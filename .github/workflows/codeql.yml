@@ -1,20 +1,12 @@
 name: CodeQL
 
-# Trusted CodeQL gate for TogetherWeOwn/two-bot-next. An org ruleset scoped to
-# that repository requires this file at a pinned commit, so a pull request
-# cannot change the scan or the verdict that judges it. This repository only
-# hosts the file; its own runs skip every job.
-#
-# Code scanning keys a configuration by workflow path, job id, matrix and
-# category. Two-bot-next's own `.github/workflows/codeql.yml` analyses main with
-# the same path, `analyze` job, matrix and categories, so these PR results
-# compare against main's. Rename none of them in one place only.
-#
-# The job's own verdict is the gate: a PR-controlled workflow can upload SARIF
-# too, so the upload is best effort and the verdict reads only the SARIF this
-# job produced. Ruleset-required workflows start only on `opened`,
-# `synchronize` and `reopened`, whatever `types` says, so a draft-held run is
-# rerun when the PR is marked ready (two-bot-next's `codeql-ready.yml`).
+# Trusted CodeQL gate for TogetherWeOwn/two-bot-next, required there at a pinned
+# commit by an org ruleset, so a PR cannot change the scan or verdict judging it.
+# Its own runs here skip. The path, `analyze` job, matrix and categories match
+# two-bot-next's main-only codeql.yml (the configuration key); change both together.
+# Any PR workflow can upload SARIF, so the upload is best effort and the verdict
+# reads only this job's SARIF. Required workflows start only on opened, synchronize
+# and reopened; two-bot-next's codeql-ready.yml reruns a draft-held run when ready.
 on:
   pull_request:
   merge_group:
@@ -104,14 +96,9 @@ jobs:
           SARIF_DIR: ${{ runner.temp }}/codeql-sarif
         run: |
           python3 -I - <<'PY'
-          """Fail on results the `baseline-codeql` thresholds would block.
-
-          A result blocks when its rule's security severity is 7.0 or more
-          (high or critical), or when a rule without one reports `error`.
-          Alerts a person dismissed excuse as many results with the same rule,
-          file and message. Dismissals by bots or GitHub Actions do not count:
-          a PR workflow holding `security-events: write` could make those.
-          """
+          # Block what `baseline-codeql` blocks: security severity >= 7.0, or `error`
+          # from a rule without one. Each alert a person (never a bot: a PR workflow
+          # could be one) dismissed excuses one result with the same rule, file and message.
           import collections
           import json
           import os

@@ -153,10 +153,8 @@ class Shape(unittest.TestCase):
         self.assertEqual(TEXT.count("category: /language:${{ matrix.language }}"), 2)
         self.assertEqual(SOURCE.name, "codeql.yml")
 
-    def test_triggers_are_what_ruleset_dispatch_honours(self):
+    def test_triggers_and_source_repo_skip(self):
         self.assertIn("on:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\n\n", TEXT)
-
-    def test_source_repo_skips_and_others_scan(self):
         self.assertIn("if: github.repository_id != '1403503756'", TEXT)
 
     def test_verdict_owns_the_result(self):
