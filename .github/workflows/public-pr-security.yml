@@ -46,16 +46,20 @@ jobs:
           import argparse
           import datetime
           import hashlib
+          import http.client
           import io
           import json
           import os
           import re
           import selectors
           import signal
+          import ssl
           import subprocess
           import tarfile
           import time
+          import urllib.error
           import urllib.request
+          import uuid
           from pathlib import Path, PurePosixPath
 
           MAX_FILES = 20000
@@ -63,6 +67,10 @@ jobs:
           MAX_FILE_BYTES = 16 * 1024 * 1024
           MAX_MODULES = 32
           SCAN_SECONDS = 300
+          MAX_TOOL_DOWNLOAD_BYTES = 64 * 1024 * 1024
+          TOOL_DOWNLOAD_ATTEMPTS = 3
+          # GitHub release assets can return 618 when a cached signed redirect has expired.
+          RETRYABLE_DOWNLOAD_STATUS = {408, 429, 500, 502, 503, 504, 618}
           TOOLS = {
               "pinact": {
                   "version": "5.0.2",
@@ -264,15 +272,45 @@ jobs:
               return dest
 
 
+          def download_tool_archive(name, url):
+              for attempt in range(1, TOOL_DOWNLOAD_ATTEMPTS + 1):
+                  # Pins are bare release URLs. Restart there with a new cache key every
+                  # time so urllib follows a newly issued redirect instead of replaying it.
+                  request = urllib.request.Request(f"{url}?download_nonce={uuid.uuid4().hex}",
+                                                   headers={"User-Agent": "public-pr-security-gate"})
+                  try:
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          archive = response.read(MAX_TOOL_DOWNLOAD_BYTES + 1)
+                          require(len(archive) <= MAX_TOOL_DOWNLOAD_BYTES, "tool download too large")
+                          if response.length:
+                              # urllib's bounded read can return short without raising.
+                              raise http.client.IncompleteRead(archive, response.length)
+                      return archive
+                  except urllib.error.HTTPError as error:
+                      error.close()
+                      failure = f"HTTP {error.code}"
+                      retryable = error.code in RETRYABLE_DOWNLOAD_STATUS
+                  except (OSError, http.client.HTTPException) as error:
+                      reason = error.reason if isinstance(error, urllib.error.URLError) else error
+                      failure = type(reason).__name__
+                      retryable = (
+                          isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead))
+                          and not isinstance(reason, ssl.SSLError)
+                      )
+
+                  # Redirect URLs and remote error text can contain signed credentials.
+                  if not retryable or attempt == TOOL_DOWNLOAD_ATTEMPTS:
+                      raise GateError(f"{name} download failed ({failure})")
+                  print(f"{name} download attempt {attempt} failed ({failure}); refreshing release redirect", flush=True)
+                  time.sleep(attempt)
+
+
           def install_tools(names, destination):
               destination.mkdir(parents=True, exist_ok=True)
               for name in names:
                   require(name in TOOLS, "unknown scanner installation")
                   tool = TOOLS[name]
-                  request = urllib.request.Request(tool["url"], headers={"User-Agent": "public-pr-security-gate"})
-                  with urllib.request.urlopen(request, timeout=60) as response:
-                      archive = response.read(64 * 1024 * 1024 + 1)
-                  require(len(archive) <= 64 * 1024 * 1024, "tool download too large")
+                  archive = download_tool_archive(name, tool["url"])
                   require(hashlib.sha256(archive).hexdigest() == tool["sha256"], f"checksum mismatch: {name}")
                   # Never extract an archive, nor trust its symlinks, permissions or paths.
                   with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
