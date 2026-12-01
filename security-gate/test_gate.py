@@ -11,8 +11,14 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 ROOT = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("trusted_gate", ROOT / "gate.py")
@@ -540,10 +546,15 @@ class ShapeTests(unittest.TestCase):
 
     def test_download_checksum_failure_precedes_execution(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(gate.urllib.request, "urlopen") as download:
-            download.return_value.__enter__.return_value.read.return_value = b"wrong binary"
+                patch.object(gate.urllib.request, "urlopen") as download, \
+                patch.object(gate.tarfile, "open") as open_archive:
+            response = download.return_value.__enter__.return_value
+            response.read.return_value = b"wrong binary"
+            response.length = 0
             with self.assertRaisesRegex(gate.GateError, "checksum mismatch"):
                 gate.install_tools(["pinact"], Path(tmp))
+            download.assert_called_once()
+            open_archive.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_archive_does_not_extract_untrusted_paths(self):
@@ -558,10 +569,117 @@ class ShapeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(gate, "TOOLS", tools), \
                 patch.object(gate.urllib.request, "urlopen") as download:
-            download.return_value.__enter__.return_value.read.return_value = archive
+            response = download.return_value.__enter__.return_value
+            response.read.return_value = archive
+            response.length = 0
             with self.assertRaisesRegex(gate.GateError, "invalid tool archive"):
                 gate.install_tools(["fake"], Path(tmp))
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class ToolDownloadTests(unittest.TestCase):
+    def test_expired_redirect_refreshes_and_installs_verified_bytes(self):
+        binary = b"synthetic scanner"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            member = tarfile.TarInfo("fake")
+            member.size = len(binary)
+            tar.addfile(member, io.BytesIO(binary))
+        archive = buf.getvalue()
+        release_queries = []
+        asset_queries = []
+
+        class ReleaseServer(BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urlsplit(self.path)
+                query = parse_qs(url.query)
+                if url.path == "/release":
+                    fresh = bool(release_queries) and query and query not in release_queries
+                    release_queries.append(query)
+                    signature = "fresh" if fresh else "expired"
+                    self.send_response(302)
+                    self.send_header("Location", f"/asset?jwt={signature}")
+                    self.end_headers()
+                elif url.path == "/asset":
+                    asset_queries.append(query)
+                    if query == {"jwt": ["expired"]}:
+                        self.send_error(618, "jwt:expired")
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(archive)))
+                        self.end_headers()
+                        self.wfile.write(archive)
+                else:
+                    self.send_error(404)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), ReleaseServer) as server, \
+                tempfile.TemporaryDirectory() as tmp, patch.object(gate.time, "sleep"), \
+                patch.object(gate.uuid, "uuid4", side_effect=[UUID(int=1), UUID(int=2)]):
+            opener = gate.urllib.request.build_opener(gate.urllib.request.ProxyHandler({}))
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                tools = {"fake": {"url": f"http://127.0.0.1:{server.server_port}/release",
+                                  "sha256": gate.hashlib.sha256(archive).hexdigest(),
+                                  "member": "fake"}}
+                with patch.object(gate, "TOOLS", tools), \
+                        patch.object(gate.urllib.request, "urlopen", opener.open):
+                    gate.install_tools(["fake"], Path(tmp))
+                self.assertEqual((Path(tmp) / "fake").read_bytes(), binary)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(release_queries, [
+            {"download_nonce": [UUID(int=i).hex]} for i in (1, 2)
+        ])
+        self.assertEqual(asset_queries, [{"jwt": ["expired"]}, {"jwt": ["fresh"]}])
+
+    def test_http_failure_retries_are_bounded_and_do_not_expose_signed_urls(self):
+        for status, attempts in ((618, 3), (503, 3), (404, 1)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(gate.urllib.request, "urlopen") as download, \
+                    patch.object(gate.time, "sleep") as pause, redirect_stdout(io.StringIO()) as log:
+                download.side_effect = [
+                    urllib.error.HTTPError("https://example.invalid/asset?jwt=private", status,
+                                           "untrusted response text", {}, io.BytesIO())
+                    for _ in range(attempts)
+                ]
+                with self.assertRaisesRegex(gate.GateError, f"^pinact download failed \\(HTTP {status}\\)$"):
+                    gate.install_tools(["pinact"], Path(tmp))
+                requests = [call.args[0].full_url for call in download.call_args_list]
+                self.assertEqual(len(requests), attempts)
+                self.assertEqual(len(set(requests)), attempts)
+                self.assertEqual(pause.call_count, attempts - 1)
+                self.assertEqual(log.getvalue().splitlines(), [
+                    f"pinact download attempt {attempt} failed (HTTP {status}); refreshing release redirect"
+                    for attempt in range(1, attempts)
+                ])
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_short_body_refreshes_and_oversized_body_fails_without_retry(self):
+        with patch.object(gate.urllib.request, "urlopen") as download, \
+                patch.object(gate.time, "sleep"), patch.object(gate, "MAX_TOOL_DOWNLOAD_BYTES", 4):
+            response = download.return_value.__enter__.return_value
+
+            def read(size):
+                self.assertEqual(size, 5)
+                response.length = 0 if response.read.call_count > 1 else 1
+                return b"abcd" if response.length == 0 else b"a"
+
+            response.read.side_effect = read
+            url = "https://example.invalid/release"
+            self.assertEqual(gate.download_tool_archive("fake", url), b"abcd")
+            self.assertEqual(download.call_count, 2)
+
+            download.reset_mock()
+            response.read.side_effect = None
+            response.read.return_value = b"abcde"
+            with self.assertRaisesRegex(gate.GateError, "tool download too large"):
+                gate.download_tool_archive("fake", url)
+            download.assert_called_once()
 
 
 class DenyPolicyCase(unittest.TestCase):
