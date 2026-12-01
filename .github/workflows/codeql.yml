@@ -1,0 +1,220 @@
+name: CodeQL
+
+# Trusted CodeQL gate for TogetherWeOwn/two-bot-next. An org ruleset scoped to
+# that repository requires this file at a pinned commit, so a pull request
+# cannot change the scan or the verdict that judges it. This repository only
+# hosts the file; its own runs skip every job.
+#
+# Code scanning keys a configuration by workflow path, job id, matrix and
+# category. Two-bot-next's own `.github/workflows/codeql.yml` analyses main with
+# the same path, `analyze` job, matrix and categories, so these PR results
+# compare against main's. Rename none of them in one place only.
+#
+# The job's own verdict is the gate: a PR-controlled workflow can upload SARIF
+# too, so the upload is best effort and the verdict reads only the SARIF this
+# job produced. Ruleset-required workflows start only on `opened`,
+# `synchronize` and `reopened`, whatever `types` says, so a draft-held run is
+# rerun when the PR is marked ready (two-bot-next's `codeql-ready.yml`).
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  # A newer PR event cancels an older scan. Reruns and merge groups get their
+  # own group, so a rerun of an older head never displaces the current scan.
+  group: >-
+    codeql-required-${{ github.event.pull_request.number || github.ref }}-${{
+    (github.event_name != 'pull_request' || github.run_attempt != '1')
+    && github.run_id || 'scan' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    if: github.repository_id != '1403503756' # Only the required runs elsewhere scan.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: write # Cancel this run while the PR is a draft.
+      contents: read
+      pull-requests: read
+      security-events: write # Upload results and read dismissed alerts.
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    steps:
+      - name: Hold draft pull requests
+        # Reads the live state, not the event payload: a rerun after the PR
+        # is marked ready must scan. Any outcome other than a scan is a
+        # cancelled or failed run, never a pass.
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .draft) || draft=unknown
+          if [ "$draft" = false ]; then
+            exit 0
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::Could not read the PR's draft state; rerun this job."
+            exit 1
+          fi
+          echo "::notice::Draft PR: CodeQL runs when the PR is marked ready."
+          if gh run cancel "$GITHUB_RUN_ID"; then
+            sleep 60
+          fi
+          echo "::error::Draft PR: CodeQL did not run."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
+          output: ${{ runner.temp }}/codeql-sarif
+          upload: never
+
+      - name: Upload results
+        # Code scanning rejects this upload while default setup is on. The
+        # `baseline-codeql` ruleset still blocks a PR without results.
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif
+          category: /language:${{ matrix.language }}
+
+      - name: Block new high-severity results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SARIF_DIR: ${{ runner.temp }}/codeql-sarif
+        run: |
+          python3 -I - <<'PY'
+          """Fail on results the `baseline-codeql` thresholds would block.
+
+          A result blocks when its rule's security severity is 7.0 or more
+          (high or critical), or when a rule without one reports `error`.
+          Alerts a person dismissed excuse as many results with the same rule,
+          file and message. Dismissals by bots or GitHub Actions do not count:
+          a PR workflow holding `security-events: write` could make those.
+          """
+          import collections
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          LINK = re.compile(r"\[([^\]]*)\]\(\d+\)")
+          HIGH = 7.0
+
+          class Rejected(Exception):
+              pass
+
+          def data(text):
+              # File names come from the PR; escape them before they reach a workflow command.
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def prop(text):
+              return data(text).replace(":", "%3A").replace(",", "%2C")
+
+          def norm(text):
+              return " ".join(LINK.sub(r"\1", text or "").split())
+
+          def blocking_results(sarif):
+              found = []
+              for run in sarif.get("runs", []):
+                  tool = run.get("tool", {})
+                  rules = {}
+                  for component in [tool.get("driver", {}), *tool.get("extensions", [])]:
+                      for rule in component.get("rules", []):
+                          rules.setdefault(rule.get("id"), rule)
+                  if "results" not in run:
+                      raise Rejected("A SARIF run has no results list")
+                  for result in run["results"]:
+                      rule_id = result.get("ruleId") or result.get("rule", {}).get("id")
+                      rule = rules.get(rule_id, {})
+                      severity = rule.get("properties", {}).get("security-severity")
+                      if severity is not None:
+                          blocks = float(severity) >= HIGH
+                      else:
+                          level = result.get("level") or rule.get("defaultConfiguration", {}).get("level", "warning")
+                          blocks = level == "error"
+                      if not blocks:
+                          continue
+                      location = (result.get("locations") or [{}])[0].get("physicalLocation", {})
+                      path = location.get("artifactLocation", {}).get("uri", "")
+                      line = location.get("region", {}).get("startLine")
+                      found.append(((rule_id, path, norm(result.get("message", {}).get("text"))), line))
+              return found
+
+          def allowances(alerts):
+              allowed = collections.Counter()
+              for alert in alerts:
+                  by = alert.get("dismissed_by") or {}
+                  if alert.get("state") != "dismissed" or by.get("type") != "User":
+                      continue
+                  instance = alert.get("most_recent_instance") or {}
+                  key = (alert.get("rule", {}).get("id"), instance.get("location", {}).get("path", ""),
+                         norm(instance.get("message", {}).get("text")))
+                  allowed[key] += 1
+              return allowed
+
+          def verdict(results, allowed):
+              left, blocked = collections.Counter(allowed), []
+              for key, line in results:
+                  if left[key] > 0:
+                      left[key] -= 1
+                  else:
+                      blocked.append((key, line))
+              return blocked
+
+          def dismissed_alerts(repo):
+              out = subprocess.run(
+                  ["gh", "api", "--paginate",
+                   f"repos/{repo}/code-scanning/alerts?state=dismissed&tool_name=CodeQL&per_page=100",
+                   "--jq", ".[]"],
+                  check=True, capture_output=True, text=True,
+              )
+              return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+
+          def main():
+              try:
+                  files = sorted(Path(os.environ["SARIF_DIR"]).glob("*.sarif"))
+                  if not files:
+                      raise Rejected("CodeQL produced no SARIF")
+                  results = []
+                  for path in files:
+                      sarif = json.loads(path.read_text())
+                      if not sarif.get("runs"):
+                          raise Rejected(f"{path.name} has no runs")
+                      results += blocking_results(sarif)
+                  blocked = verdict(results, allowances(dismissed_alerts(os.environ["GITHUB_REPOSITORY"]))) if results else []
+              except Rejected as error:
+                  sys.exit(f"CodeQL verdict failed: {error}")
+              except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                  sys.exit("CodeQL verdict failed: could not read the results or dismissed alerts")
+              for (rule_id, path, _), line in blocked:
+                  print(f"::error file={prop(path)},line={int(line or 1)}::{data(f'CodeQL {rule_id} blocks this PR')}")
+              if blocked:
+                  sys.exit(f"{len(blocked)} new high-severity or error CodeQL result(s)")
+              print(f"CodeQL verdict passed: {len(results)} blocking-level result(s), all dismissed")
+
+          if __name__ == "__main__":
+              main()
+          PY
