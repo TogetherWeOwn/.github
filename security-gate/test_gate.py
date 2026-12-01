@@ -16,8 +16,8 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parent
@@ -642,11 +642,11 @@ class ToolDownloadTests(unittest.TestCase):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(gate.urllib.request, "urlopen") as download, \
                     patch.object(gate.time, "sleep") as pause, redirect_stdout(io.StringIO()) as log:
-                def fail(*args, **kwargs):
-                    raise urllib.error.HTTPError("https://example.invalid/asset?jwt=private",
-                                                 status, "untrusted response text", {}, io.BytesIO())
-
-                download.side_effect = fail
+                download.side_effect = [
+                    urllib.error.HTTPError("https://example.invalid/asset?jwt=private", status,
+                                           "untrusted response text", {}, io.BytesIO())
+                    for _ in range(attempts)
+                ]
                 with self.assertRaisesRegex(gate.GateError, f"^pinact download failed \\(HTTP {status}\\)$"):
                     gate.install_tools(["pinact"], Path(tmp))
                 requests = [call.args[0].full_url for call in download.call_args_list]
