@@ -1,0 +1,129 @@
+name: CodeQL guard
+
+# Required on TogetherWeOwn/two-bot-next by an org ruleset at a pinned commit,
+# so a PR cannot change it. Two-bot-next runs CodeQL in advanced setup, where a
+# PR runs its own copy of `.github/workflows/codeql.yml`, and the
+# `baseline-codeql` code_scanning rule judges whatever results get uploaded.
+# This guard keeps those results honest:
+# - `codeql.yml` is absent or exactly a reviewed blob listed in ALLOWED;
+# - no other workflow mentions `security-events`, `write-all`, the CodeQL
+#   action or the code scanning API, so nothing else can upload or dismiss;
+# - there is no `.github/codeql/` configuration.
+# GitHub forbids the CodeQL actions themselves in ruleset workflows. The guard
+# reads Git objects only and never runs PR code. Its own runs here skip.
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  codeql-guard:
+    name: codeql-guard
+    if: github.repository_id != '1403503756'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch the candidate tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the hash-pinned YAML scanner
+        run: |
+          cat > "$RUNNER_TEMP/requirements.txt" <<'REQ'
+          PyYAML==6.0.3 \
+              --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc \
+              --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6 \
+              --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5
+          REQ
+          python3 -m venv "$RUNNER_TEMP/guard-python"
+          "$RUNNER_TEMP/guard-python/bin/python" -m pip install --require-hashes --only-binary=:all: \
+            --disable-pip-version-check -q -r "$RUNNER_TEMP/requirements.txt"
+
+      - name: Check the CodeQL scanner and upload rights
+        run: |
+          "$RUNNER_TEMP/guard-python/bin/python" -I - <<'PY'
+          import subprocess
+          import sys
+
+          import yaml
+
+          SCANNER = ".github/workflows/codeql.yml"
+          # Reviewed blobs of two-bot-next's codeql.yml (`git hash-object`).
+          ALLOWED = {
+              "7d99f48cbf71e1fb0ff0ea419bfcd3e0ae95b675",  # two-bot-next#2915
+          }
+          EXACT = {"security-events", "write-all"}
+          PARTS = ("codeql-action", "code-scanning", "upload-sarif")
+
+          class Rejected(Exception):
+              pass
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+          def tree(rev):
+              """Map path -> (mode, blob) for every entry under .github/."""
+              entries = {}
+              for line in git("ls-tree", "-r", "-z", "--full-tree", rev, "--", ".github").split(b"\0"):
+                  if not line:
+                      continue
+                  meta, path = line.split(b"\t", 1)
+                  mode, kind, oid = meta.decode().split()
+                  entries[path.decode("utf-8", "surrogateescape")] = (mode, kind, oid)
+              return entries
+
+          def forbidden(text):
+              for _ in yaml.parse(text):  # Reject what the parser rejects; GitHub would too.
+                  pass
+              hits = []
+              for token in yaml.scan(text):
+                  if isinstance(token, yaml.ScalarToken):
+                      value = token.value.strip().lower()
+                      if value in EXACT or any(part in value for part in PARTS):
+                          hits.append(value[:60])
+              return hits
+
+          def check(rev):
+              problems = []
+              entries = tree(rev)
+              for path, (mode, kind, oid) in sorted(entries.items()):
+                  workflow = path.startswith(".github/workflows/") and path.count("/") == 2
+                  if path.startswith(".github/codeql/"):
+                      problems.append(f"{path}: CodeQL configuration is not allowed")
+                  elif workflow and (kind != "blob" or mode not in ("100644", "100755")):
+                      problems.append(f"{path}: workflow must be a regular file")
+                  elif path == SCANNER:
+                      if oid not in ALLOWED:
+                          problems.append(f"{path}: blob {oid} is not a reviewed scanner")
+                  elif workflow and path.endswith((".yml", ".yaml")):
+                      try:
+                          hits = forbidden(git("cat-file", "blob", oid).decode("utf-8"))
+                      except (UnicodeDecodeError, yaml.YAMLError):
+                          problems.append(f"{path}: not readable YAML")
+                          continue
+                      if hits:
+                          problems.append(f"{path}: may upload or dismiss code scanning results ({', '.join(hits)})")
+              return problems
+
+          def esc(text):
+              return str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          def main(rev="HEAD"):
+              try:
+                  problems = check(rev)
+              except (OSError, ValueError, subprocess.SubprocessError) as error:
+                  sys.exit(f"CodeQL guard could not read the candidate tree: {type(error).__name__}")
+              for problem in problems:
+                  print(f"::error::{esc(problem)}")
+              if problems:
+                  sys.exit(f"CodeQL guard rejected {len(problems)} path(s)")
+              print("CodeQL guard passed")
+
+          if __name__ == "__main__":
+              main()
+          PY
