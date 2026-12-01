@@ -457,13 +457,18 @@ class ApiError(Exception):
 
 
 class GitHubApi:
-    def __init__(self, token, repo, base="https://api.github.com"):
+    def __init__(self, token, repo, base="https://api.github.com", graphql_url=None):
         self.token = token
         self.repo = repo
         self.base = base.rstrip("/")
+        if graphql_url:
+            self.graphql_url = graphql_url.rstrip("/")
+        elif self.base.endswith("/api/v3"):
+            self.graphql_url = f"{self.base[:-3]}/graphql"
+        else:
+            self.graphql_url = f"{self.base}/graphql"
 
-    def request(self, method, path, body=None):
-        url = f"{self.base}{path}"
+    def _open_json(self, method, url, label, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Accept", "application/vnd.github+json")
@@ -477,7 +482,7 @@ class GitHubApi:
                 raw = resp.read().decode()
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            raise ApiError(f"{method} {path} -> HTTP {exc.code}") from exc
+            raise ApiError(f"{method} {label} -> HTTP {exc.code}") from exc
         # Transport failures are NOT all wrapped in URLError: a dropped
         # connection raises http.client.RemoteDisconnected (an OSError) out
         # of getresponse(), and a truncated body raises
@@ -485,7 +490,34 @@ class GitHubApi:
         # Catch the full transport family so main() can keep the exit-0
         # advisory contract. OSError also covers URLError and TimeoutError.
         except (http.client.HTTPException, OSError, json.JSONDecodeError) as exc:
-            raise ApiError(f"{method} {path} -> {exc}") from exc
+            raise ApiError(f"{method} {label} -> {exc}") from exc
+
+    def request(self, method, path, body=None):
+        return self._open_json(method, f"{self.base}{path}", path, body=body)
+
+    def graphql(self, query, variables=None):
+        payload = self._open_json(
+            "POST",
+            self.graphql_url,
+            "/graphql",
+            body={"query": query, "variables": variables or {}},
+        )
+        if not isinstance(payload, dict):
+            raise ApiError("POST /graphql -> malformed GraphQL response")
+        errors = payload.get("errors")
+        if errors:
+            if isinstance(errors, list):
+                msgs = [
+                    str(err.get("message") or err) if isinstance(err, dict) else str(err)
+                    for err in errors
+                ]
+            else:
+                msgs = [str(errors)]
+            raise ApiError(f"POST /graphql -> GraphQL error: {'; '.join(msgs)}")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ApiError("POST /graphql -> missing GraphQL data")
+        return data
 
     def paged(self, path):
         items = []
@@ -559,6 +591,76 @@ class GitHubApi:
 
     def pr_reviews(self, number):
         return self.paged(f"/repos/{self.repo}/pulls/{number}/reviews")
+
+    def pr_review_push_access(self, number):
+        """Return PR reviews with GraphQL authorCanPushToRepository metadata."""
+        parts = self.repo.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ApiError(f"invalid repository identity {self.repo!r}")
+        owner, name = parts
+        query = """
+        query($owner: String!, $name: String!, $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              reviews(first: 100, after: $after) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  databaseId
+                  author { login }
+                  state
+                  commit { oid }
+                  authorAssociation
+                  authorCanPushToRepository
+                }
+              }
+            }
+          }
+        }
+        """
+        reviews = []
+        after = None
+        seen_cursors = set()
+        while True:
+            data = self.graphql(
+                query,
+                {"owner": owner, "name": name, "number": int(number), "after": after},
+            )
+            repo_obj = data.get("repository")
+            pr_obj = repo_obj.get("pullRequest") if isinstance(repo_obj, dict) else None
+            reviews_obj = pr_obj.get("reviews") if isinstance(pr_obj, dict) else None
+            if not isinstance(reviews_obj, dict):
+                raise ApiError("POST /graphql -> malformed pull request review data")
+            nodes = reviews_obj.get("nodes")
+            page_info = reviews_obj.get("pageInfo")
+            if not isinstance(nodes, list) or not isinstance(page_info, dict):
+                raise ApiError("POST /graphql -> malformed pull request review page")
+            for node in nodes:
+                if not isinstance(node, dict):
+                    raise ApiError("POST /graphql -> malformed review node")
+                author = node.get("author")
+                commit = node.get("commit")
+                reviews.append({
+                    "id": node.get("databaseId"),
+                    "login": author.get("login") or "" if isinstance(author, dict) else "",
+                    "state": node.get("state") or "",
+                    "commit_id": commit.get("oid") or "" if isinstance(commit, dict) else "",
+                    "author_association": node.get("authorAssociation") or "",
+                    "author_can_push": node.get("authorCanPushToRepository") is True,
+                })
+            has_next = page_info.get("hasNextPage")
+            if not isinstance(has_next, bool):
+                raise ApiError("POST /graphql -> malformed pageInfo")
+            if not has_next:
+                return reviews
+            end_cursor = page_info.get("endCursor")
+            if (not isinstance(end_cursor, str) or not end_cursor
+                    or end_cursor in seen_cursors):
+                raise ApiError("POST /graphql -> invalid or repeated GraphQL cursor")
+            seen_cursors.add(end_cursor)
+            after = end_cursor
 
     def permission_level(self, username):
         """The user's permission on this repository ('admin', 'write', ...).
@@ -674,7 +776,8 @@ def weekly(api, log=print):
     return report
 
 
-def approved_by_non_author(reviews, author, head_sha, permission_of):
+def approved_by_non_author(reviews, author, head_sha, permission_of,
+                           fallback_push_access=None, log=None):
     """Whether some non-author approves the pull request at `head_sha`.
 
     Reviews arrive chronologically. COMMENTED and PENDING reviews do not
@@ -687,8 +790,11 @@ def approved_by_non_author(reviews, author, head_sha, permission_of):
     write, maintain or administer this repository: association is not
     authorization, since a read-only organization member reports MEMBER
     but cannot grant the exception. `permission_of` maps a login to its
-    repository permission; a lookup failure is not authorization. An
-    approval by the pull request's own author never qualifies.
+    repository permission; when collaborator lookup fails with HTTP 403
+    (as with default workflow GITHUB_TOKEN), `fallback_push_access` can
+    verify GraphQL `authorCanPushToRepository` on that exact review.
+    Other lookup failures fail closed with a warning. An approval by the
+    pull request's own author never qualifies.
     """
     latest = {}
     for review in reviews:
@@ -697,17 +803,71 @@ def approved_by_non_author(reviews, author, head_sha, permission_of):
         if login and state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             latest[login] = review
 
-    def authorized(login):
+    gql_state = {"loaded": False, "latest": {}, "error": None}
+
+    def graphql_latest():
+        if not gql_state["loaded"]:
+            gql_state["loaded"] = True
+            try:
+                raw_reviews = fallback_push_access()
+            except ApiError as exc:
+                gql_state["error"] = exc
+            else:
+                latest_gql = {}
+                for grev in raw_reviews:
+                    g_login = grev.get("login") or ""
+                    g_state = grev.get("state") or ""
+                    if g_login and g_state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                        latest_gql[g_login.casefold()] = grev
+                gql_state["latest"] = latest_gql
+        if gql_state["error"] is not None:
+            raise gql_state["error"]
+        return gql_state["latest"]
+
+    def authorized(login, review):
         try:
             return permission_of(login) in ("admin", "maintain", "write")
-        except ApiError:
+        except ApiError as exc:
+            if "HTTP 403" in str(exc) and fallback_push_access is not None:
+                try:
+                    gql_reviews = graphql_latest()
+                except ApiError as gql_exc:
+                    if log is not None:
+                        log(
+                            f"::warning::pr_size gate: could not verify repository "
+                            f"permission for reviewer {login!r} "
+                            f"(REST: {exc}; GraphQL: {gql_exc})"
+                        )
+                    return False
+                g_rev = gql_reviews.get(login.casefold())
+                if g_rev is None:
+                    return False
+                rev_id = review.get("id")
+                if type(rev_id) is int and g_rev.get("id") != rev_id:
+                    return False
+                if (g_rev.get("state") == "APPROVED"
+                        and g_rev.get("commit_id") == head_sha
+                        and g_rev.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+                        and g_rev.get("author_can_push") is True):
+                    if log is not None:
+                        log(
+                            f"pr_size gate: collaborator permission lookup returned "
+                            f"HTTP 403; verified push access for reviewer {login!r} via GraphQL"
+                        )
+                    return True
+                return False
+            if log is not None:
+                log(
+                    f"::warning::pr_size gate: could not verify repository "
+                    f"permission for reviewer {login!r}: {exc}"
+                )
             return False
 
     return any(
         review.get("state") == "APPROVED"
         and review.get("commit_id") == head_sha
         and review.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
-        and authorized(login)
+        and authorized(login, review)
         for login, review in latest.items()
         if login != author
     )
@@ -792,11 +952,14 @@ def gate_pr(api, number, threshold, extra_globs,
             "Exception to the required PR size gate: needs an APPROVED review "
             "from someone other than the author",
         )
+    fallback = getattr(api, "pr_review_push_access", None)
     exception = EXCEPTION_LABEL in labels and approved_by_non_author(
         api.pr_reviews(number),
         api.pr_author(number),
         api.pr_head_sha(number),
         api.permission_level,
+        fallback_push_access=(lambda: fallback(number)) if callable(fallback) else None,
+        log=log,
     )
     if exception:
         log(f"PR #{number}: {EXCEPTION_LABEL} approved by a non-author; gate passes")
@@ -840,6 +1003,7 @@ def main(argv):
         os.environ.get("GH_TOKEN", ""),
         repo,
         os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+        os.environ.get("GITHUB_GRAPHQL_URL") or None,
     )
     if mode == "landed":
         try:

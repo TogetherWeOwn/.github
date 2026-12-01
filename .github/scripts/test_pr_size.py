@@ -912,6 +912,177 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("::error::pr_size gate could not verify size:", out.getvalue())
 
+    def _run_gate_with_http(self, *, rest_reviews, gql_pages=None, perm_status=403,
+                            perm_body=None, gql_status=200, extra_env=None):
+        calls = []
+
+        def urlopen(request, timeout):
+            method = request.get_method()
+            calls.append((method, request.full_url, request.data))
+            if method == "POST" and request.full_url.endswith("/graphql"):
+                if gql_status != 200:
+                    raise urllib.error.HTTPError(request.full_url, gql_status, "Err", {}, None)
+                payload = gql_pages.pop(0)
+            elif request.full_url.endswith("/pulls/7/files?per_page=100&page=1"):
+                payload = self._over()
+            elif request.full_url.endswith("/pulls/7"):
+                payload = {
+                    "labels": [{"name": pr_size.EXCEPTION_LABEL}],
+                    "user": {"login": "author"},
+                    "head": {"sha": "head-sha"},
+                    "base": {"sha": "base-sha"},
+                    "changed_files": 1,
+                }
+            elif request.full_url.endswith("/pulls/7/reviews?per_page=100&page=1"):
+                payload = rest_reviews
+            elif request.full_url.endswith("/collaborators/reviewer/permission"):
+                if perm_status != 200:
+                    raise urllib.error.HTTPError(request.full_url, perm_status, "Forbidden", {}, None)
+                payload = perm_body or {"permission": "read"}
+            elif request.full_url.endswith("/issues/7/comments?per_page=100&page=1"):
+                payload = []
+            elif method in ("POST", "PATCH") and "/issues/" in request.full_url:
+                payload = {"id": 99}
+            else:
+                self.fail(f"unexpected request: {method} {request.full_url}")
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+            return resp
+
+        env = {**self.ENV, **(extra_env or {})}
+        out = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen), \
+                mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out):
+            code = pr_size.main(["pr_size.py", "gate"])
+        return code, out.getvalue(), calls
+
+    @staticmethod
+    def _gql_page(nodes, has_next=False, cursor=None):
+        return {"data": {"repository": {"pullRequest": {"reviews": {
+            "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
+            "nodes": nodes,
+        }}}}}
+
+    def test_permission_403_falls_back_to_graphql_author_can_push(self):
+        rest = [{**self._approved(), "id": 101}]
+        gql = [self._gql_page([{
+            "databaseId": 101, "author": {"login": "Reviewer"}, "state": "APPROVED",
+            "commit": {"oid": "head-sha"}, "authorAssociation": "MEMBER",
+            "authorCanPushToRepository": True,
+        }])]
+        code, out, calls = self._run_gate_with_http(rest_reviews=rest, gql_pages=gql)
+        self.assertEqual(code, 0, out)
+        self.assertIn("verified push access", out)
+        self.assertEqual(sum(1 for _, u, _ in calls if u.endswith("/graphql")), 1)
+
+    def test_permission_403_graphql_read_only_member_rejected(self):
+        rest = [{**self._approved(), "id": 102}]
+        gql = [self._gql_page([{
+            "databaseId": 102, "author": {"login": "reviewer"}, "state": "APPROVED",
+            "commit": {"oid": "head-sha"}, "authorAssociation": "MEMBER",
+            "authorCanPushToRepository": False,
+        }])]
+        code, _out, _calls = self._run_gate_with_http(rest_reviews=rest, gql_pages=gql)
+        self.assertEqual(code, 1)
+
+    def test_permission_403_graphql_bot_none_association_rejected(self):
+        rest = [{**self._approved(), "id": 103}]
+        gql = [self._gql_page([{
+            "databaseId": 103, "author": {"login": "reviewer"}, "state": "APPROVED",
+            "commit": {"oid": "head-sha"}, "authorAssociation": "NONE",
+            "authorCanPushToRepository": True,
+        }])]
+        code, _out, _calls = self._run_gate_with_http(rest_reviews=rest, gql_pages=gql)
+        self.assertEqual(code, 1)
+
+    def test_permission_403_graphql_old_head_or_dismissed_rejected(self):
+        rest = [{**self._approved(), "id": 104}]
+        for nodes in (
+            [{
+                "databaseId": 104, "author": {"login": "reviewer"}, "state": "APPROVED",
+                "commit": {"oid": "old-sha"}, "authorAssociation": "MEMBER",
+                "authorCanPushToRepository": True,
+            }],
+            [
+                {
+                    "databaseId": 104, "author": {"login": "reviewer"}, "state": "APPROVED",
+                    "commit": {"oid": "head-sha"}, "authorAssociation": "MEMBER",
+                    "authorCanPushToRepository": True,
+                },
+                {
+                    "databaseId": 105, "author": {"login": "reviewer"}, "state": "DISMISSED",
+                    "commit": {"oid": "head-sha"}, "authorAssociation": "MEMBER",
+                    "authorCanPushToRepository": True,
+                },
+            ],
+        ):
+            with self.subTest(nodes=nodes):
+                code, _out, _calls = self._run_gate_with_http(
+                    rest_reviews=rest, gql_pages=[self._gql_page(nodes)],
+                )
+                self.assertEqual(code, 1)
+
+    def test_permission_403_graphql_error_fails_closed_with_warning(self):
+        rest = [{**self._approved(), "id": 106}]
+        for kwargs in (
+            {"gql_pages": [{"errors": [{"message": "forbidden"}]}]},
+            {"gql_status": 403},
+        ):
+            with self.subTest(kwargs=kwargs):
+                code, out, _calls = self._run_gate_with_http(rest_reviews=rest, **kwargs)
+                self.assertEqual(code, 1)
+                self.assertIn("::warning::pr_size gate: could not verify repository permission", out)
+
+    def test_permission_rest_read_does_not_call_graphql(self):
+        rest = [{**self._approved(), "id": 107}]
+        code, _out, calls = self._run_gate_with_http(
+            rest_reviews=rest, perm_status=200, perm_body={"permission": "read"},
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(any(u.endswith("/graphql") for _, u, _ in calls))
+
+    def test_permission_403_graphql_paginates_and_derives_ghes_url(self):
+        rest = [{**self._approved(), "id": 202}]
+        pages = [
+            self._gql_page([{
+                "databaseId": 201, "author": {"login": "other"}, "state": "COMMENTED",
+                "commit": {"oid": "head-sha"}, "authorAssociation": "NONE",
+                "authorCanPushToRepository": False,
+            }], has_next=True, cursor="c1"),
+            self._gql_page([{
+                "databaseId": 202, "author": {"login": "reviewer"}, "state": "APPROVED",
+                "commit": {"oid": "head-sha"}, "authorAssociation": "OWNER",
+                "authorCanPushToRepository": True,
+            }], has_next=False, cursor=None),
+        ]
+        code, _out, calls = self._run_gate_with_http(
+            rest_reviews=rest,
+            gql_pages=list(pages),
+            extra_env={"GITHUB_API_URL": "https://ghes.example.com/api/v3"},
+        )
+        self.assertEqual(code, 0)
+        gql_calls = [u for _, u, _ in calls if u.endswith("/graphql")]
+        self.assertEqual(gql_calls, ["https://ghes.example.com/api/graphql"] * 2)
+
+        override_code, _out, override_calls = self._run_gate_with_http(
+            rest_reviews=rest,
+            gql_pages=list(pages),
+            extra_env={"GITHUB_GRAPHQL_URL": "https://custom.example.com/graphql"},
+        )
+        self.assertEqual(override_code, 0)
+        self.assertTrue(any(u == "https://custom.example.com/graphql" for _, u, _ in override_calls))
+
+    def test_permission_403_graphql_review_id_mismatch_rejected(self):
+        rest = [{**self._approved(), "id": 301}]
+        gql = [self._gql_page([{
+            "databaseId": 999, "author": {"login": "reviewer"}, "state": "APPROVED",
+            "commit": {"oid": "head-sha"}, "authorAssociation": "MEMBER",
+            "authorCanPushToRepository": True,
+        }])]
+        code, _out, _calls = self._run_gate_with_http(rest_reviews=rest, gql_pages=gql)
+        self.assertEqual(code, 1)
+
     ENV: ClassVar[dict[str, str]] = {"REPO": "owner/name", "GH_TOKEN": "test-token", "PR_NUMBER": "7",
            "PR_SIZE_GATE_THRESHOLD": "400", "PR_SIZE_GATE_FILES": "20",
            "PR_SIZE_HARD_STOP": "1000", "PR_SIZE_WARN_THRESHOLD": "200"}
