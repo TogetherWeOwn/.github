@@ -5,8 +5,6 @@ starters. Files here do not install workflows or apply GitHub settings by themse
 
 ## Start here
 
-- **[STANDARD.md](STANDARD.md)** — canonical PR, CI, governance, deployment and release standard.
-- [New repo checklist](NEW-REPO-CHECKLIST.md) — properties, effective-rule verification and bootstrap.
 - [Contributing](CONTRIBUTING.md) — how to contribute.
 - [Security](SECURITY.md), [support](SUPPORT.md), [code of conduct](CODE_OF_CONDUCT.md).
 - [Public PR security gate](PUBLIC-PR-SECURITY.md).
