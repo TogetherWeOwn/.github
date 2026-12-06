@@ -195,25 +195,31 @@ def is_whole_file_removal(entry):
 
 
 def removal_only(files, extra_globs=()):
-    """True when every counted file is a whole-file removal, within the cap."""
+    """True when every counted file is a whole-file removal, within the cap.
+
+    Excluded paths never count, so they do not count toward the cap either.
+    """
     removals = 0
     for entry in files:
-        if is_whole_file_removal(entry):
-            removals += 1
-        elif not is_excluded(entry.get("filename", ""), extra_globs):
+        if is_excluded(entry.get("filename", ""), extra_globs):
+            continue
+        if not is_whole_file_removal(entry):
             return False
+        removals += 1
     return 0 < removals <= REMOVAL_ONLY_FILE_LIMIT
 
 
 def removal_note(files, extra_globs=()):
-    """One log line on whole-file removals, or None when there are none."""
-    removals = sum(1 for entry in files if is_whole_file_removal(entry))
-    if not removals:
-        return None
-    if removal_only(files, extra_globs):
-        return f"Removal-only change: {removals} whole-file removals are not counted"
-    return (f"{removals} whole-file removals are counted: the change is not removal-only "
-            f"or removes over {REMOVAL_ONLY_FILE_LIMIT} files")
+    """Log lines on counted whole-file removals: none, or a summary and each path."""
+    removed = [entry["filename"] for entry in files if is_whole_file_removal(entry)
+               and not is_excluded(entry.get("filename", ""), extra_globs)]
+    if not removed:
+        return []
+    if not removal_only(files, extra_globs):
+        return [f"{len(removed)} whole-file removals are counted: the change is not "
+                f"removal-only or removes over {REMOVAL_ONLY_FILE_LIMIT} files"]
+    return ([f"Removal-only change: {len(removed)} whole-file removals are not counted"]
+            + [f"Removed (not counted): {name}" for name in removed])
 
 
 def count_files(files, extra_globs=()):
@@ -369,8 +375,8 @@ def comment_body(counted, excluded, counted_files, threshold):
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word}, over the {threshold}-line advisory threshold "
-         f"({excluded} further lines in lockfiles, generated files, "
-         "fixtures and removal-only deletions are not counted)."),
+         f"({excluded} further lines in lockfiles, generated files and "
+         "fixtures are not counted)."),
         "",
         ("Smaller pull requests get faster, more careful review. If this change "
          "can be split into independently mergeable pieces, please consider "
@@ -406,8 +412,7 @@ def gate_failure_body(counted, excluded, counted_files,
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word} (raw diff {raw} lines including "
-         f"{excluded} in lockfiles, generated files, fixtures and "
-         "removal-only deletions, which "
+         f"{excluded} in lockfiles, generated files and fixtures, which "
          f"are not counted), over the {threshold}-line / {file_threshold}-file "
          "gate. Reviewers - automated and human alike - cannot review "
          "diffs this large carefully, so this check fails now instead of "
@@ -469,9 +474,9 @@ def gate_warn_body(counted, excluded, counted_files,
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word} (raw diff {counted + excluded} "
-         f"lines including {excluded} in lockfiles, generated files, "
-         "fixtures and removal-only deletions, which are not counted) - "
-         f"over the {warn}-line review target but under the {threshold}-line / "
+         f"lines including {excluded} in lockfiles, generated files and "
+         f"fixtures, which are not counted) - over the {warn}-line review "
+         f"target but under the {threshold}-line / "
          f"{file_threshold}-file gate, so this check passes. "
          "The target is 100-200 lines and 10 files or fewer; smaller pull "
          "requests get faster, more careful review."),
@@ -808,7 +813,7 @@ def gate_pr(api, number, threshold, extra_globs,
         f"{threshold} lines / {file_threshold} files, hard stop {hard_stop}, "
         f"warn from {warn}"
     )
-    if note := removal_note(files, extra_globs):
+    for note in removal_note(files, extra_globs):
         log(note)
     if counted <= threshold and counted_files <= file_threshold:
         if counted >= warn:
@@ -874,7 +879,7 @@ def gate_landed(files, extra_globs, threshold=DEFAULT_GATE_THRESHOLD,
     counted, excluded, counted_files = count_files(files, extra_globs)
     log(f"Landed range: {counted} counted lines ({counted_files} files), "
         f"raw diff {counted + excluded} lines ({excluded} excluded)")
-    if note := removal_note(files, extra_globs):
+    for note in removal_note(files, extra_globs):
         log(note)
     for entry in files:
         if is_excluded(entry["filename"], extra_globs):

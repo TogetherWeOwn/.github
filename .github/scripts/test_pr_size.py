@@ -103,7 +103,9 @@ class Sizing(unittest.TestCase):
              "additions": 0, "deletions": 40},
         ]
         self.assertEqual(pr_size.count_files(files), (0, 740, 0))
-        self.assertIn("Removal-only change: 1 ", pr_size.removal_note(files))
+        self.assertEqual(pr_size.removal_note(files), [
+            "Removal-only change: 1 whole-file removals are not counted",
+            "Removed (not counted): test/old.test.ts"])
 
     def test_mixed_change_counts_removals_partial_deletions_and_renames(self):
         files = [
@@ -115,8 +117,9 @@ class Sizing(unittest.TestCase):
              "additions": 0, "deletions": 5},
         ]
         self.assertEqual(pr_size.count_files(files), (795, 0, 3))
-        self.assertIn("1 whole-file removals are counted", pr_size.removal_note(files))
-        self.assertIsNone(pr_size.removal_note(files[1:]))
+        self.assertEqual(len(pr_size.removal_note(files)), 1)
+        self.assertIn("1 whole-file removals are counted", pr_size.removal_note(files)[0])
+        self.assertEqual(pr_size.removal_note(files[1:]), [])
 
     def test_removal_only_cap(self):
         limit = pr_size.REMOVAL_ONLY_FILE_LIMIT
@@ -124,6 +127,12 @@ class Sizing(unittest.TestCase):
                   "additions": 0, "deletions": 10} for i in range(limit + 1)]
         self.assertEqual(pr_size.count_files(files[:limit]), (0, 10 * limit, 0))
         self.assertEqual(pr_size.count_files(files), (10 * (limit + 1), 0, limit + 1))
+        # Excluded removals were never counted, so they do not use up the cap.
+        fixtures = [{"filename": f"test/fixtures/f{i}.json", "status": "removed",
+                     "additions": 0, "deletions": 10} for i in range(5)]
+        self.assertEqual(pr_size.count_files(files[:limit] + fixtures),
+                         (0, 10 * (limit + 5), 0))
+        self.assertEqual(len(pr_size.removal_note(files[:limit] + fixtures)), limit + 1)
 
     def test_removed_status_with_additions_is_still_counted(self):
         files = [{"filename": "src/odd.ts", "status": "removed",
@@ -285,6 +294,20 @@ class LandedObjects(unittest.TestCase):
                                    ([kept], "inventories disagree")):
                 with self.subTest(error=error), self.assertRaisesRegex(ValueError, error), \
                         mock.patch.object(pr_size, "parse_landed_numstat", return_value=numstat):
+                    pr_size.read_landed_files(objects, before, purge)
+            real_run = subprocess.run
+
+            def names(stdout):
+                def run(command, **kwargs):
+                    if "--name-status" in command:
+                        return subprocess.CompletedProcess(command, 0, stdout, b"")
+                    return real_run(command, **kwargs)
+                return run
+            for stdout, error in ((b"Z\0gone.txt\0", "invalid landed-range file status"),
+                                  (b"D\0also-gone.txt\0R100\0x\0", "truncated"),
+                                  (b"D\0also-gone.txt\0D\0gone.txt", "truncated")):
+                with self.subTest(stdout=stdout), self.assertRaisesRegex(ValueError, error), \
+                        mock.patch.object(pr_size.subprocess, "run", names(stdout)):
                     pr_size.read_landed_files(objects, before, purge)
 
     def test_hostile_caller_diff_configuration_is_not_executed(self):
@@ -638,6 +661,7 @@ class Gate(unittest.TestCase):
                                         self.HARD_STOP, self.WARN, log=logs.append))
         self.assertEqual(api.calls, [])
         self.assertIn("Removal-only change: 40 whole-file removals are not counted", logs)
+        self.assertIn("Removed (not counted): test/t39.test.ts", logs)
         partial = [dict(entry, status="modified") for entry in removals]
         self.assertFalse(self._call(FakeApi(partial)))
         mixed = removals + [{"filename": "src/a.ts", "status": "modified",
