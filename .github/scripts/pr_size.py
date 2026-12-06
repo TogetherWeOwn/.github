@@ -27,12 +27,14 @@ Two contracts share this one file:
 
 Size is additions + deletions over the files the pull-request API reports,
 excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
-adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A removal-only
+adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A deletion-only
 change - every other counted file is a whole-file removal (API status
-"removed" with no additions, or a Git delete in a landed range), at most
-REMOVAL_ONLY_FILE_LIMIT of them - drops those removals from the line and
-file counts: nothing is left to read but the file list. In any other change,
-removals count as before. A renamed file is judged by its new path. Binary
+"removed" with no additions, or a Git delete in a landed range) or a
+deletion-only edit of a test file (status "modified", no additions, some
+deletions, a TEST_DIRS directory or TEST_NAME_GLOBS name), at most
+DELETION_ONLY_FILE_LIMIT of them - drops those files from the line and
+file counts: no new line is left to read. In any other change, they count
+as before. A renamed file is judged by its new path. Binary
 files report 0 additions/deletions in the API, so images and other binaries
 never inflate the count. The gate and its
 comments report raw and reviewable (counted) totals separately: the raw
@@ -104,7 +106,10 @@ DEFAULT_GATE_THRESHOLD = 400
 DEFAULT_GATE_FILE_THRESHOLD = 20
 DEFAULT_HARD_STOP_THRESHOLD = 1000
 DEFAULT_WARN_THRESHOLD = 200
-REMOVAL_ONLY_FILE_LIMIT = 300
+DELETION_ONLY_FILE_LIMIT = 300
+# Test paths whose deletion-only edits a deletion-only change does not count.
+TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
+TEST_NAME_GLOBS = ("test_*.py", "*_test.*", "*_tests.*", "*.test.*", "*.spec.*")
 EXCEPTION_LABEL = "size-exception"
 EXCEPTION_LABEL_COLOR = "5319E7"
 # The split procedure for over-gate pull requests, published once in the
@@ -194,47 +199,73 @@ def is_whole_file_removal(entry):
     return entry.get("status") == "removed" and int(entry.get("additions", 0)) == 0
 
 
-def removal_only(files, extra_globs=()):
-    """True when every counted file is a whole-file removal, within the cap.
+def is_test_path(path):
+    """True for a path in a test directory or with a test file name."""
+    *dirs, name = path.split("/")
+    return (any(part in TEST_DIRS for part in dirs)
+            or any(fnmatch.fnmatchcase(name, glob) for glob in TEST_NAME_GLOBS))
+
+
+def is_test_deletion(entry):
+    """True for an edit of a kept test file that only deletes lines."""
+    return (entry.get("status") == "modified"
+            and int(entry.get("additions", 0)) == 0
+            and int(entry.get("deletions", 0)) > 0
+            and is_test_path(entry.get("filename", "")))
+
+
+def is_deletion(entry):
+    """True for a file a deletion-only change leaves uncounted."""
+    return is_whole_file_removal(entry) or is_test_deletion(entry)
+
+
+def deletion_only(files, extra_globs=()):
+    """True when every counted file is a whole-file removal or a deletion-only
+    test edit, within the cap.
 
     Excluded paths never count, so they do not count toward the cap either.
     """
-    removals = 0
+    deletions = 0
     for entry in files:
         if is_excluded(entry.get("filename", ""), extra_globs):
             continue
-        if not is_whole_file_removal(entry):
+        if not is_deletion(entry):
             return False
-        removals += 1
-    return 0 < removals <= REMOVAL_ONLY_FILE_LIMIT
+        deletions += 1
+    return 0 < deletions <= DELETION_ONLY_FILE_LIMIT
 
 
 def removal_note(files, extra_globs=()):
-    """Log lines on counted whole-file removals: none, or a summary and each path."""
-    removed = [entry["filename"] for entry in files if is_whole_file_removal(entry)
+    """Log lines on counted deletions: none, or a summary and each path."""
+    deleted = [entry for entry in files if is_deletion(entry)
                and not is_excluded(entry.get("filename", ""), extra_globs)]
-    if not removed:
+    if not deleted:
         return []
-    if not removal_only(files, extra_globs):
-        return [(f"{len(removed)} whole-file removals are counted: the change is not "
-                 f"removal-only or removes over {REMOVAL_ONLY_FILE_LIMIT} files")]
-    return ([f"Removal-only change: {len(removed)} whole-file removals are not counted"]
-            + [f"Removed (not counted): {name}" for name in removed])
+    if not deletion_only(files, extra_globs):
+        return [(f"{len(deleted)} whole-file removals and test deletions are counted: "
+                 f"the change is not deletion-only or touches over "
+                 f"{DELETION_ONLY_FILE_LIMIT} files")]
+    removed = [entry["filename"] for entry in deleted if is_whole_file_removal(entry)]
+    trimmed = [entry["filename"] for entry in deleted if is_test_deletion(entry)]
+    return ([f"Deletion-only change: {len(removed)} whole-file removals and "
+             f"{len(trimmed)} test deletions are not counted"]
+            + [f"Removed (not counted): {name}" for name in removed]
+            + [f"Test lines deleted (not counted): {name}" for name in trimmed])
 
 
 def count_files(files, extra_globs=()):
     """files: API file objects. Returns (counted, excluded, counted_files).
 
     Excluded paths add to `excluded`, never to the counted lines or files, and
-    so do whole-file removals in a removal-only change.
+    so do the deletions in a deletion-only change.
     """
     counted = 0
     excluded = 0
     counted_files = 0
-    skip_removals = removal_only(files, extra_globs)
+    skip_deletions = deletion_only(files, extra_globs)
     for entry in files:
         lines = int(entry.get("additions", 0)) + int(entry.get("deletions", 0))
-        if ((skip_removals and is_whole_file_removal(entry))
+        if ((skip_deletions and is_deletion(entry))
                 or is_excluded(entry.get("filename", ""), extra_globs)):
             excluded += lines
         else:
@@ -344,7 +375,7 @@ def read_landed_files(objects_dir, before, after):
         if raw_names and not raw_names.endswith(b"\0"):
             raise ValueError("truncated landed-range name inventory")
         fields = iter(raw_names.split(b"\0")[:-1])
-        names, removed = [], set()
+        names, removed, modified = [], set(), set()
         for status in fields:
             if not re.fullmatch(rb"[ACDMRTUXB][0-9]*", status):
                 raise ValueError("invalid landed-range file status")
@@ -357,6 +388,8 @@ def read_landed_files(objects_dir, before, after):
             names.append(name.decode("utf-8", "surrogateescape"))
             if status == b"D":
                 removed.add(names[-1])
+            elif status == b"M":
+                modified.add(names[-1])
         if names != [entry["filename"] for entry in files]:
             raise ValueError("landed-range inventories disagree")
         for entry in files:
@@ -364,6 +397,8 @@ def read_landed_files(objects_dir, before, after):
                 if entry["additions"]:
                     raise ValueError("landed-range removal has additions")
                 entry["status"] = "removed"
+            elif entry["filename"] in modified:
+                entry["status"] = "modified"
         return files
 
 

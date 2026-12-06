@@ -104,8 +104,49 @@ class Sizing(unittest.TestCase):
         ]
         self.assertEqual(pr_size.count_files(files), (0, 740, 0))
         self.assertEqual(pr_size.removal_note(files), [
-            "Removal-only change: 1 whole-file removals are not counted",
+            "Deletion-only change: 1 whole-file removals and 0 test deletions are not counted",
             "Removed (not counted): test/old.test.ts"])
+
+    def test_test_deletions_pass_but_added_lines_or_non_test_paths_count(self):
+        trims = [
+            {"filename": "crates/bot/tests/flows.rs", "status": "modified",
+             "additions": 0, "deletions": 300},
+            {"filename": "scripts/test_gate.py", "status": "modified",
+             "additions": 0, "deletions": 200},
+            {"filename": "web/__tests__/app.tsx", "status": "modified",
+             "additions": 0, "deletions": 150},
+            {"filename": "src/store_tests.rs", "status": "modified",
+             "additions": 0, "deletions": 100},
+            {"filename": "pkg/api_test.go", "status": "modified",
+             "additions": 0, "deletions": 50},
+            {"filename": "ui/spec/form.ts", "status": "modified",
+             "additions": 0, "deletions": 25},
+            {"filename": "ui/form.spec.ts", "status": "modified",
+             "additions": 0, "deletions": 25},
+            {"filename": "test/old.test.ts", "status": "removed",
+             "additions": 0, "deletions": 700},
+        ]
+        self.assertEqual(pr_size.count_files(trims), (0, 1550, 0))
+        note = pr_size.removal_note(trims)
+        self.assertEqual(note[0], "Deletion-only change: 1 whole-file removals "
+                                  "and 7 test deletions are not counted")
+        self.assertIn("Test lines deleted (not counted): scripts/test_gate.py", note)
+        # One added line anywhere makes every file count.
+        added = [dict(trims[0], additions=1)] + trims[1:]
+        self.assertEqual(pr_size.count_files(added), (1551, 0, 8))
+        # A deletion-only edit outside a test path counts, and so does the rest.
+        prod = trims + [{"filename": "src/app.ts", "status": "modified",
+                         "additions": 0, "deletions": 10}]
+        self.assertEqual(pr_size.count_files(prod), (1560, 0, 9))
+        for name in ("src/latest.rs", "src/contest/a.py", "docs/testing.md",
+                     "src/tests.rs", "testdata/a.json"):
+            self.assertFalse(pr_size.is_test_path(name), name)
+        # A rename or a mode change in a test path is not a test deletion.
+        for status in ("renamed", "copied", "changed", None):
+            entry = dict(trims[0], status=status)
+            self.assertFalse(pr_size.is_test_deletion(entry), status)
+        # An edit that changes nothing is not a deletion.
+        self.assertFalse(pr_size.is_test_deletion(dict(trims[0], deletions=0)))
 
     def test_mixed_change_counts_removals_partial_deletions_and_renames(self):
         files = [
@@ -118,11 +159,12 @@ class Sizing(unittest.TestCase):
         ]
         self.assertEqual(pr_size.count_files(files), (795, 0, 3))
         self.assertEqual(len(pr_size.removal_note(files)), 1)
-        self.assertIn("1 whole-file removals are counted", pr_size.removal_note(files)[0])
+        self.assertIn("1 whole-file removals and test deletions are counted",
+                      pr_size.removal_note(files)[0])
         self.assertEqual(pr_size.removal_note(files[1:]), [])
 
-    def test_removal_only_cap(self):
-        limit = pr_size.REMOVAL_ONLY_FILE_LIMIT
+    def test_deletion_only_cap(self):
+        limit = pr_size.DELETION_ONLY_FILE_LIMIT
         files = [{"filename": f"test/t{i}.ts", "status": "removed",
                   "additions": 0, "deletions": 10} for i in range(limit + 1)]
         self.assertEqual(pr_size.count_files(files[:limit]), (0, 10 * limit, 0))
@@ -133,6 +175,12 @@ class Sizing(unittest.TestCase):
         self.assertEqual(pr_size.count_files(files[:limit] + fixtures),
                          (0, 10 * (limit + 5), 0))
         self.assertEqual(len(pr_size.removal_note(files[:limit] + fixtures)), limit + 1)
+        # Test deletions share the cap with whole-file removals.
+        trims = [{"filename": f"tests/t{i}.rs", "status": "modified",
+                  "additions": 0, "deletions": 10} for i in range(limit + 1)]
+        self.assertEqual(pr_size.count_files(trims[:limit]), (0, 10 * limit, 0))
+        self.assertEqual(pr_size.count_files(trims), (10 * (limit + 1), 0, limit + 1))
+        self.assertEqual(pr_size.count_files(trims[:limit - 1] + files[:2])[2], limit + 1)
 
     def test_removed_status_with_additions_is_still_counted(self):
         files = [{"filename": "src/odd.ts", "status": "removed",
@@ -394,6 +442,38 @@ class LandedObjects(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(pr_size.main(["pr_size.py", "landed"]), 1)
 
+    def test_landed_test_deletions_are_not_counted(self):
+        with tempfile.TemporaryDirectory() as repo:
+            env = fixture_git_env()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], env=env,
+                                               stderr=subprocess.DEVNULL).decode().strip()
+
+            def write(name, text):
+                os.makedirs(os.path.dirname(os.path.join(repo, name)), exist_ok=True)
+                with open(os.path.join(repo, name), "w", encoding="utf-8") as handle:
+                    handle.write(text)
+
+            git("init", "--quiet")
+            body = "".join(f"line {i}\n" for i in range(20))
+            for name in ("tests/flow.rs", "src/app.rs"):
+                write(name, body)
+            git("add", ".")
+            git("commit", "-qm", "before")
+            before = git("rev-parse", "HEAD")
+            write("tests/flow.rs", body[: body.index("line 15")])
+            git("commit", "-qam", "trim")
+            trim = git("rev-parse", "HEAD")
+            objects = os.path.join(repo, ".git", "objects")
+            files = pr_size.read_landed_files(objects, before, trim)
+            self.assertEqual(files[0].get("status"), "modified")
+            self.assertEqual(pr_size.count_files(files), (0, 5, 0))
+            write("src/app.rs", body[: body.index("line 19")])
+            git("commit", "-qam", "trim source")
+            files = pr_size.read_landed_files(objects, before, git("rev-parse", "HEAD"))
+            self.assertEqual(pr_size.count_files(files), (6, 0, 2))
+
 
 class LandedGate(unittest.TestCase):
     def test_boundaries_never_use_pr_exception(self):
@@ -652,7 +732,7 @@ class Gate(unittest.TestCase):
             for i in range(count)
         ]
 
-    def test_removal_only_passes_but_mixed_or_partial_deletions_fail(self):
+    def test_deletion_only_passes_but_mixed_or_non_test_deletions_fail(self):
         removals = [{"filename": f"test/t{i}.test.ts", "status": "removed",
                      "additions": 0, "deletions": 900} for i in range(40)]
         api = FakeApi(removals)
@@ -660,10 +740,19 @@ class Gate(unittest.TestCase):
         self.assertTrue(pr_size.gate_pr(api, 7, self.GATE, (), self.GATE_FILES,
                                         self.HARD_STOP, self.WARN, log=logs.append))
         self.assertEqual(api.calls, [])
-        self.assertIn("Removal-only change: 40 whole-file removals are not counted", logs)
+        self.assertIn("Deletion-only change: 40 whole-file removals and "
+                      "0 test deletions are not counted", logs)
         self.assertIn("Removed (not counted): test/t39.test.ts", logs)
         partial = [dict(entry, status="modified") for entry in removals]
-        self.assertFalse(self._call(FakeApi(partial)))
+        self.assertTrue(self._call(FakeApi(partial)))
+        self.assertFalse(self._call(FakeApi(partial + [dict(partial[0], additions=1)])))
+        source = [dict(entry, filename=f"src/s{i}.ts")
+                  for i, entry in enumerate(partial)]
+        self.assertFalse(self._call(FakeApi(source)))
+        over = [dict(partial[0], filename=f"test/t{i}.test.ts", deletions=1)
+                for i in range(pr_size.DELETION_ONLY_FILE_LIMIT + 1)]
+        self.assertTrue(self._call(FakeApi(over[:-1])))
+        self.assertFalse(self._call(FakeApi(over)))
         mixed = removals + [{"filename": "src/a.ts", "status": "modified",
                              "additions": 1, "deletions": 0}]
         self.assertFalse(self._call(FakeApi(mixed)))

@@ -449,8 +449,8 @@ labeller or silence its own label by deleting a local copy.
 
 - **Thresholds are central and fixed**: `size/S` <= 100, `size/M` <= 400,
   `size/L` <= 1000 counted lines (additions + deletions, lockfiles /
-  generated files / fixtures excluded, and whole-file removals excluded in a
-  removal-only change), `size/XL` above that. They are not
+  generated files / fixtures excluded, and whole-file removals and test
+  deletions excluded in a deletion-only change), `size/XL` above that. They are not
   caller inputs; changing them is one reviewed PR here.
 - **Advisory only, permanently - with one deliberate exception.** The
   `pr-size` label workflow is never a required status check and must never
@@ -505,7 +505,10 @@ removal-only change (every other file is excluded, and at most 300 files are
 removed), whole-file removals leave both the line and file counts: nothing
 is left to read, and the file list still shows every deleted path. In any
 other change they count as before, as do deletions inside a kept file and
-renames. Hiding files in GitHub's display is not
+renames. A deletion-only edit of a kept test file (no additions; a `tests/`,
+`test/`, `__tests__/` or `spec/` directory, or a `test_*.py`, `*_test.*`,
+`*_tests.*`, `*.test.*` or `*.spec.*` name) counts as a removal here, under
+the same 300-file cap. Hiding files in GitHub's display is not
 exclusion - only the script's exclusions, per repo config, count.
 
 - **Thresholds** (never raise per-repository): target 100-200 reviewable
