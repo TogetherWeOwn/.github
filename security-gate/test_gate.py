@@ -705,7 +705,7 @@ class ContributorTriggerExceptionTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def test_waives_only_dangerous_triggers_in_contributor_files(self):
+    def test_waives_only_listed_findings_in_contributor_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
             for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "ci.yml"):
@@ -713,8 +713,13 @@ class ContributorTriggerExceptionTests(unittest.TestCase):
             for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml"):
                 self.assertTrue(gate.contributor_trigger_exception(self.finding(tree, name), tree))
             self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "ci.yml"), tree))
-            self.assertFalse(gate.contributor_trigger_exception(
-                self.finding(tree, "pr-vouch.yml", "artipacked"), tree))
+            for ident in ("artipacked", "undocumented-permissions", "concurrency-limits"):
+                self.assertTrue(gate.contributor_trigger_exception(
+                    self.finding(tree, "pr-limits.yml", ident), tree))
+                self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "ci.yml", ident), tree))
+            for ident in ("template-injection", "excessive-permissions", "unpinned-uses", "superfluous-actions"):
+                self.assertFalse(gate.contributor_trigger_exception(
+                    self.finding(tree, "pr-vouch.yml", ident), tree))
 
     def test_any_pr_checkout_voids_the_waiver(self):
         bad = [

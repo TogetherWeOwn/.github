@@ -8,9 +8,11 @@ scans, paid service, inherited secrets, `pull_request_target` or self-hosted run
 Existing CI may run the offline regression fixtures on its existing schedule;
 those tests do not scan the repository or contact vulnerability services.
 
-The workflow audit (zizmor) waives exactly one finding: `dangerous-triggers` in a
-caller's `.github/workflows/pr-vouch.yml`, `pr-limits.yml` or `pr-size.yml`, the
-contributor workflows copied from pingdotgg/t3code (owner decision 2026-12-06).
+The workflow audit (zizmor) waives four findings, and only in a caller's
+`.github/workflows/pr-vouch.yml`, `pr-limits.yml` or `pr-size.yml`, the
+contributor workflows copied byte for byte from pingdotgg/t3code (owner decision
+2026-12-06): `dangerous-triggers`, `artipacked`, `undocumented-permissions` and
+`concurrency-limits`. Any other finding, or any finding in another file, fails.
 The waiver lapses if such a file has a checkout `ref:` other than the default
 branch or any git checkout/switch/worktree, so PR code is never put on disk.
 

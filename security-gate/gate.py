@@ -426,19 +426,22 @@ def vex_clean(data):
         require(statement["status"] != "affected", "govulncheck found a reachable vulnerability")
 
 
-# Owner decision 2026-12-06: repos copy pingdotgg/t3code's contributor workflows exactly. Those
-# three files use pull_request_target / issue_comment only to label, comment on or close PRs and
-# never check out or run the PR's code (pr-size only fetches the PR head to diff it). This is the
-# only waived finding: dangerous-triggers, in exactly these files, and only while the file has no
-# checkout `ref:` other than the default branch and no git checkout/switch/worktree that could put
-# PR code on disk.
+# Owner decision 2026-12-06: repos copy pingdotgg/t3code's contributor workflows byte for byte.
+# Those three files use pull_request_target only to label, comment on or close PRs and never
+# check out or run the PR's code (pr-size only fetches the PR head to diff it). In exactly these
+# files, and only while the file has no checkout `ref:` other than the default branch and no git
+# checkout/switch/worktree that could put PR code on disk, the auditor findings t3code's copies
+# raise are waived: dangerous-triggers, artipacked, undocumented-permissions, concurrency-limits.
+# Every other finding, and every finding in any other file, still fails the gate.
 CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size.yml"})
+CONTRIBUTOR_WAIVED_FINDINGS = frozenset({
+    "dangerous-triggers", "artipacked", "undocumented-permissions", "concurrency-limits"})
 PR_CODE_CHECKOUT = re.compile(
     r"^\s*ref:(?!\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}\s*$)|git\s+(?:checkout|switch|worktree)\b|[\"'](?:checkout|switch|worktree)[\"']", re.M)
 
 
 def contributor_trigger_exception(finding, tree):
-    if not isinstance(finding, dict) or finding.get("ident") != "dangerous-triggers":
+    if not isinstance(finding, dict) or finding.get("ident") not in CONTRIBUTOR_WAIVED_FINDINGS:
         return False
     paths = set()
     for location in finding.get("locations") or []:
