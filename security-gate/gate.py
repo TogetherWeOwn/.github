@@ -427,13 +427,13 @@ def vex_clean(data):
 
 
 # Owner decision 2026-12-06: repos copy pingdotgg/t3code's contributor workflows byte for byte.
-# Those three files use pull_request_target only to label, comment on or close PRs and never
+# Those four files (issue-vouch too) use pull_request_target / issues only to label, comment on or close PRs and never
 # check out or run the PR's code (pr-size only fetches the PR head to diff it). In exactly these
 # files, and only while the file has no checkout `ref:` other than the default branch and no git
 # checkout/switch/worktree that could put PR code on disk, the auditor findings t3code's copies
 # raise are waived: dangerous-triggers, artipacked, undocumented-permissions, concurrency-limits.
 # Every other finding, and every finding in any other file, still fails the gate.
-CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size.yml"})
+CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "issue-vouch.yml"})
 CONTRIBUTOR_WAIVED_FINDINGS = frozenset({
     "dangerous-triggers", "artipacked", "undocumented-permissions", "concurrency-limits"})
 PR_CODE_CHECKOUT = re.compile(

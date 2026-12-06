@@ -708,9 +708,9 @@ class ContributorTriggerExceptionTests(unittest.TestCase):
     def test_waives_only_listed_findings_in_contributor_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
-            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "ci.yml"):
+            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "issue-vouch.yml", "ci.yml"):
                 self.write(tree, name, self.SAFE)
-            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml"):
+            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "issue-vouch.yml"):
                 self.assertTrue(gate.contributor_trigger_exception(self.finding(tree, name), tree))
             self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "ci.yml"), tree))
             for ident in ("artipacked", "undocumented-permissions", "concurrency-limits"):
