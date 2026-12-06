@@ -693,5 +693,51 @@ class DenyPolicyCase(unittest.TestCase):
         self.assertNotIn("unmaintained", advisories)
 
 
+class ContributorTriggerExceptionTests(unittest.TestCase):
+    SAFE = "on:\n  pull_request_target:\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@x\n        with:\n          ref: ${{ github.event.repository.default_branch }}\n"
+
+    def finding(self, tree, name, ident="dangerous-triggers"):
+        return {"ident": ident, "locations": [{"symbolic": {"key": {"Local": {
+            "verbatim_path": str(tree / ".github/workflows" / name)}}}}]}
+
+    def write(self, tree, name, text):
+        path = tree / ".github/workflows" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_waives_only_dangerous_triggers_in_contributor_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "ci.yml"):
+                self.write(tree, name, self.SAFE)
+            for name in ("pr-vouch.yml", "pr-limits.yml", "pr-size.yml"):
+                self.assertTrue(gate.contributor_trigger_exception(self.finding(tree, name), tree))
+            self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "ci.yml"), tree))
+            self.assertFalse(gate.contributor_trigger_exception(
+                self.finding(tree, "pr-vouch.yml", "artipacked"), tree))
+
+    def test_any_pr_checkout_voids_the_waiver(self):
+        bad = [
+            "          ref: ${{ github.event.pull_request.head.sha }}\n",
+            "      - run: git checkout FETCH_HEAD\n",
+            "            execFileSync('git', ['switch', ref]);\n",
+            "      - run: git worktree add pr refs/pull/1/head\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            for line in bad:
+                self.write(tree, "pr-size.yml", self.SAFE + line)
+                self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "pr-size.yml"), tree), line)
+
+    def test_paths_outside_workflows_are_not_waived(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / "x").mkdir()
+            (tree / "x/pr-vouch.yml").write_text(self.SAFE)
+            finding = {"ident": "dangerous-triggers", "locations": [{"symbolic": {"key": {"Local": {
+                "verbatim_path": str(tree / "x/pr-vouch.yml")}}}}]}
+            self.assertFalse(gate.contributor_trigger_exception(finding, tree))
+
+
 if __name__ == "__main__":
     unittest.main()

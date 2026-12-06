@@ -426,6 +426,40 @@ def vex_clean(data):
         require(statement["status"] != "affected", "govulncheck found a reachable vulnerability")
 
 
+# Owner decision 2026-12-06: repos copy pingdotgg/t3code's contributor workflows exactly. Those
+# three files use pull_request_target / issue_comment only to label, comment on or close PRs and
+# never check out or run the PR's code (pr-size only fetches the PR head to diff it). This is the
+# only waived finding: dangerous-triggers, in exactly these files, and only while the file has no
+# checkout `ref:` other than the default branch and no git checkout/switch/worktree that could put
+# PR code on disk.
+CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size.yml"})
+PR_CODE_CHECKOUT = re.compile(
+    r"^\s*ref:(?!\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}\s*$)|git\s+(?:checkout|switch|worktree)\b|[\"'](?:checkout|switch|worktree)[\"']", re.M)
+
+
+def contributor_trigger_exception(finding, tree):
+    if not isinstance(finding, dict) or finding.get("ident") != "dangerous-triggers":
+        return False
+    paths = set()
+    for location in finding.get("locations") or []:
+        local = (((location or {}).get("symbolic") or {}).get("key") or {}).get("Local") or {}
+        paths.add(local.get("verbatim_path") or local.get("given_path"))
+    if len(paths) != 1 or None in paths:
+        return False
+    path = Path(paths.pop())
+    if not path.is_absolute():
+        path = tree / path
+    workflows = (tree / ".github" / "workflows").resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if resolved.parent != workflows or resolved.name not in CONTRIBUTOR_TRIGGER_FILES:
+        return False
+    text = resolved.read_text()
+    return PR_CODE_CHECKOUT.search(text) is None
+
+
 def workflow_scans(repo, entries, found, work, evidence, tools):
     files = found["workflows"]
     if not files:
@@ -453,7 +487,9 @@ def workflow_scans(repo, entries, found, work, evidence, tools):
             rc, data = run_scan(command, work, evidence, name, env)
             require(rc == 0, f"{name} failed ({rc})")
             if name == "zizmor":
-                require(isinstance(data, list) and not data, "zizmor reported findings or invalid output")
+                require(isinstance(data, list), "zizmor returned invalid output")
+                data = [f for f in data if not contributor_trigger_exception(f, tree)]
+                require(not data, "zizmor reported findings or invalid output")
             else:
                 sarif_clean(data)
             results.append({"scanner": name, "status": "passed", "files": files})
