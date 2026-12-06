@@ -27,9 +27,14 @@ Two contracts share this one file:
 
 Size is additions + deletions over the files the pull-request API reports,
 excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
-adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A renamed file is
-judged by its new path. Binary files report 0 additions/deletions in the API,
-so images and other binaries never inflate the count. The gate and its
+adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A removal-only
+change - every other counted file is a whole-file removal (API status
+"removed" with no additions, or a Git delete in a landed range), at most
+REMOVAL_ONLY_FILE_LIMIT of them - drops those removals from the line and
+file counts: nothing is left to read but the file list. In any other change,
+removals count as before. A renamed file is judged by its new path. Binary
+files report 0 additions/deletions in the API, so images and other binaries
+never inflate the count. The gate and its
 comments report raw and reviewable (counted) totals separately: the raw
 total is every reported line, the reviewable total is after exclusions,
 and only the reviewable total is gated. Hiding files in GitHub's display
@@ -99,6 +104,7 @@ DEFAULT_GATE_THRESHOLD = 400
 DEFAULT_GATE_FILE_THRESHOLD = 20
 DEFAULT_HARD_STOP_THRESHOLD = 1000
 DEFAULT_WARN_THRESHOLD = 200
+REMOVAL_ONLY_FILE_LIMIT = 300
 EXCEPTION_LABEL = "size-exception"
 EXCEPTION_LABEL_COLOR = "5319E7"
 # The split procedure for over-gate pull requests, published once in the
@@ -183,14 +189,53 @@ def size_label(counted):
     raise AssertionError("unreachable: XL has no cap")
 
 
+def is_whole_file_removal(entry):
+    """True only for a file the change deletes outright, never a partial edit."""
+    return entry.get("status") == "removed" and int(entry.get("additions", 0)) == 0
+
+
+def removal_only(files, extra_globs=()):
+    """True when every counted file is a whole-file removal, within the cap.
+
+    Excluded paths never count, so they do not count toward the cap either.
+    """
+    removals = 0
+    for entry in files:
+        if is_excluded(entry.get("filename", ""), extra_globs):
+            continue
+        if not is_whole_file_removal(entry):
+            return False
+        removals += 1
+    return 0 < removals <= REMOVAL_ONLY_FILE_LIMIT
+
+
+def removal_note(files, extra_globs=()):
+    """Log lines on counted whole-file removals: none, or a summary and each path."""
+    removed = [entry["filename"] for entry in files if is_whole_file_removal(entry)
+               and not is_excluded(entry.get("filename", ""), extra_globs)]
+    if not removed:
+        return []
+    if not removal_only(files, extra_globs):
+        return [(f"{len(removed)} whole-file removals are counted: the change is not "
+                 f"removal-only or removes over {REMOVAL_ONLY_FILE_LIMIT} files")]
+    return ([f"Removal-only change: {len(removed)} whole-file removals are not counted"]
+            + [f"Removed (not counted): {name}" for name in removed])
+
+
 def count_files(files, extra_globs=()):
-    """files: API file objects. Returns (counted, excluded, counted_files)."""
+    """files: API file objects. Returns (counted, excluded, counted_files).
+
+    Excluded paths add to `excluded`, never to the counted lines or files, and
+    so do whole-file removals in a removal-only change.
+    """
     counted = 0
     excluded = 0
     counted_files = 0
+    skip_removals = removal_only(files, extra_globs)
     for entry in files:
         lines = int(entry.get("additions", 0)) + int(entry.get("deletions", 0))
-        if is_excluded(entry.get("filename", ""), extra_globs):
+        if ((skip_removals and is_whole_file_removal(entry))
+                or is_excluded(entry.get("filename", ""), extra_globs)):
             excluded += lines
         else:
             counted += lines
@@ -295,12 +340,30 @@ def read_landed_files(objects_dir, before, after):
         git("fsck", "--full", "--no-reflogs", "--no-dangling", before, after)
         options = ("--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "-z")
         files = parse_landed_numstat(git("diff", *options, "--numstat", before, after, "--"))
-        raw_names = git("diff", *options, "--name-only", before, after, "--")
+        raw_names = git("diff", *options, "--name-status", before, after, "--")
         if raw_names and not raw_names.endswith(b"\0"):
             raise ValueError("truncated landed-range name inventory")
-        names = [name.decode("utf-8", "surrogateescape") for name in raw_names.split(b"\0")[:-1]]
+        fields = iter(raw_names.split(b"\0")[:-1])
+        names, removed = [], set()
+        for status in fields:
+            if not re.fullmatch(rb"[ACDMRTUXB][0-9]*", status):
+                raise ValueError("invalid landed-range file status")
+            try:
+                name = next(fields)
+                if status[:1] in (b"R", b"C"):
+                    name = next(fields)
+            except StopIteration as exc:
+                raise ValueError("truncated landed-range name inventory") from exc
+            names.append(name.decode("utf-8", "surrogateescape"))
+            if status == b"D":
+                removed.add(names[-1])
         if names != [entry["filename"] for entry in files]:
             raise ValueError("landed-range inventories disagree")
+        for entry in files:
+            if entry["filename"] in removed:
+                if entry["additions"]:
+                    raise ValueError("landed-range removal has additions")
+                entry["status"] = "removed"
         return files
 
 
@@ -750,6 +813,8 @@ def gate_pr(api, number, threshold, extra_globs,
         f"{threshold} lines / {file_threshold} files, hard stop {hard_stop}, "
         f"warn from {warn}"
     )
+    for note in removal_note(files, extra_globs):
+        log(note)
     if counted <= threshold and counted_files <= file_threshold:
         if counted >= warn:
             log(
@@ -814,6 +879,8 @@ def gate_landed(files, extra_globs, threshold=DEFAULT_GATE_THRESHOLD,
     counted, excluded, counted_files = count_files(files, extra_globs)
     log(f"Landed range: {counted} counted lines ({counted_files} files), "
         f"raw diff {counted + excluded} lines ({excluded} excluded)")
+    for note in removal_note(files, extra_globs):
+        log(note)
     for entry in files:
         if is_excluded(entry["filename"], extra_globs):
             log(f"Excluded: {entry['filename']!r}")
