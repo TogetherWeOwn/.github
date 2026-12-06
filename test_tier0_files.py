@@ -198,8 +198,9 @@ class FileExecutionContract(unittest.TestCase):
         script = self.step('workflow-checks', 'Structural rule')['run']
         # Execute the actual baseline workflow, including its existing marker
         # after name:, rather than inventing a new exemption for this repair.
-        source = ROOT / '.github/workflows/review-rules-tests.yml'
-        self.write('.github/workflows/review-rules-tests.yml', source.read_text())
+        self.write('.github/workflows/selftests.yml',
+                   'name: selftests\n# ci-policy: non-required -- engine self-tests, not a new organization gate.\n'
+                   "on:\n  pull_request:\n    paths: ['tools/**']\njobs: {}\n")
         result = self.run_step(script, PATH=f'{binary}:/usr/bin:/bin')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('declared non-required', result.stdout)

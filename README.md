@@ -7,15 +7,10 @@ starters. Files here do not install workflows or apply GitHub settings by themse
 
 - **[STANDARD.md](STANDARD.md)** — canonical PR, CI, governance, deployment and release standard.
 - [New repo checklist](NEW-REPO-CHECKLIST.md) — properties, effective-rule verification and bootstrap.
-- [Contributing](CONTRIBUTING.md) — PR syntax, review replies and attestation.
-- [Ruleset source and snapshots](rulesets/README.md) — Evaluate templates, exclusions and rollout boundary.
+- [Contributing](CONTRIBUTING.md) — how to contribute.
 - [Security](SECURITY.md), [support](SUPPORT.md), [code of conduct](CODE_OF_CONDUCT.md).
-- [Public PR security gate](PUBLIC-PR-SECURITY.md) and [test guard](TEST-GUARD.md).
+- [Public PR security gate](PUBLIC-PR-SECURITY.md).
 - [Tier-0 quality gate](docs/tier-0-quality-gate.md).
-
-`PIPELINE-STANDARD.md` and `CI-STANDARD.md` remain compatibility redirects, not
-competing policy documents. The live `pr-standards` required-workflow pin remains
-`97fc0e24038021dfaa1fc9da754c6c5d6429130f`; this consolidation does not repin it.
 
 ## Callable workflows and actions
 
@@ -26,10 +21,6 @@ Call only files with `on: workflow_call`, using a reviewed **full commit SHA**:
 | [changes.yml](.github/workflows/changes.yml) | Merge-base change detector. Required inputs: `areas-json`, `full-run-globs-json`; optional: `docs-areas-json`, `base-ref`. Outputs: `areas` (one JSON object, consumed as `fromJSON(needs.changes.outputs.areas).<area>`), `full_run` and `docs_only` (string booleans). |
 | [tier-0-quality-gate.yml](.github/workflows/tier-0-quality-gate.yml) | Deterministic quality/security checks, including gitleaks; mode and stack inputs are documented in the file. |
 | [public-pr-security.yml](.github/workflows/public-pr-security.yml) | Opt-in public PR security gate. |
-| [test-guard.yml](.github/workflows/test-guard.yml) | Test ownership gate. |
-| [review-rules.yml](.github/workflows/review-rules.yml) | Shared review-rule scanner. |
-| [pr-size.yml](.github/workflows/pr-size.yml), [pr-size-weekly.yml](.github/workflows/pr-size-weekly.yml) | Advisory labels and weekly tally; distinct permission grants. |
-| [pr-attestation.yml](.github/workflows/pr-attestation.yml) | Shadow attestation observer. |
 | [promote-staging.yml](.github/workflows/promote-staging.yml) | Resolve a qualified staging source; caller retains release gates. |
 | [calver.yml](.github/workflows/calver.yml) / [CalVer action](actions/calver/README.md) | Shared release versioning. |
 
@@ -67,8 +58,6 @@ Pin shared tooling and workflows consistently per their own adoption docs.
 
 [workflow-templates/](workflow-templates/) contains starters, not callable
 workflows. Begin with [starter-ci.yml](workflow-templates/starter-ci.yml),
-[pr-lint.yml](workflow-templates/pr-lint.yml),
-[gitleaks.yml](workflow-templates/gitleaks.yml) and
-[pr-size.yml](workflow-templates/pr-size.yml). Adapt stack commands, change areas,
+and [gitleaks.yml](workflow-templates/gitleaks.yml). Adapt stack commands, change areas,
 permissions and secrets; keep job-level gating and a fail-closed `ci-ok` aggregator.
 Never require a new check until its producer is on main and has reported there.
