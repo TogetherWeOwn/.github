@@ -497,26 +497,26 @@ refusal or a superficial review later. One definition, same repo: the
 `gate` mode of `.github/scripts/pr_size.py` behind the reusable
 `.github/workflows/pr-size-gate.yml`, reusing the advisory script's
 counted-line exclusions (lockfiles, generated files, vendored code,
-snapshots, fixtures - plus each repo's `exclude-extra`). The metric is
-additions + deletions against the PR base; gate comments report raw and
-reviewable totals separately. A whole-file removal is a file with API
-status `removed` and no additions, or a Git delete in a landed range. A
-test deletion is an edit of a kept test source file that only deletes
-lines: a code file (for example `.py`, `.rs`, `.ts`, `.go`) outside
-`.github/`, in a `tests/` or `__tests__/` directory or named `test_*.py`,
-`*_test.*`, `*_tests.*`, `*.test.*` or `*.spec.*` (case-sensitive). In a
-deletion-only change (every other file is excluded, and at most 300 files
-are whole-file removals or test deletions), those files leave both the line
-and file counts: the file list still shows every path. In any other change
-every file counts, including deletions inside kept files and renames.
+snapshots, fixtures - plus each repo's `exclude-extra`). The gate counts
+**added lines** against the PR base, and every file except a pure
+deletion: a whole-file removal (API status `removed` and no additions, or
+a Git delete in a landed range) or a kept file the change only shrinks
+(status `modified`, deletions and no additions, at any path). A change
+that only deletes therefore passes at any size, and a mixed change is
+held to the budget by what it adds; deleted lines add no new code to
+read, and the file list still shows every path. Zero-line renames, mode
+changes and binary edits still count as files. Gate comments report the
+counted and raw totals separately. The advisory `size/*` labels keep
+additions + deletions, with whole-file removals and test-file deletions
+left out of a deletion-only change of at most 300 files.
 Hiding files in GitHub's display is not
 exclusion - only the script's exclusions, per repo config, count.
 
 - **Thresholds** (never raise per-repository): target 100-200 reviewable
   lines and 10 or fewer files; warn (post a warning comment, still
-  pass) from 200 counted lines; fail over 400 counted lines or over 20
-  counted files; hard stop at or above 1,000 counted lines, where no
-  exception applies.
+  pass) from 200 counted (added) lines; fail over 400 counted lines or
+  over 20 counted files; hard stop at or above 1,000 counted lines, where
+  no exception applies.
 - **Why not Devin's ceiling**: Devin's limit is undocumented; the org
   measurement of 739 recent PR heads only brackets it (35,226 raw
   lines reviewed, labelloop#12; 47,982 refused, nntunev2#908, a

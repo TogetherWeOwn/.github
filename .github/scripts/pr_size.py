@@ -10,6 +10,11 @@ Two contracts share this one file:
   exceeds the reviewability budget - more than 400 counted lines or more
   than 20 counted files - so an over-limit pull request fails here instead
   of wasting a review cycle on a refusal (or a superficial review) later.
+  The gate counts ADDED lines, and every file except a pure deletion (a
+  whole-file removal, or a modified file with deletions and no additions,
+  at any path): no deleted line adds review load beyond its file list, so
+  a change that only deletes passes at any size, and a mixed change is
+  held to the budget by what it adds (see gate_count).
   It fails closed: if the size cannot be measured, it errors rather than
   passing silently. Pull requests at or above the 1,000-line hard stop
   have no exception: they must be split. Between the gate and the hard
@@ -25,7 +30,7 @@ Two contracts share this one file:
   reviewability budget, far below any reviewer ceiling (see the gate
   reusable's threshold comment for the sources).
 
-Size is additions + deletions over the files the pull-request API reports,
+Advisory size (labels) is additions + deletions over the files the pull-request API reports,
 excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
 adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A deletion-only
 change - every other counted file is a whole-file removal (API status
@@ -285,6 +290,47 @@ def count_files(files, extra_globs=()):
     return counted, excluded, counted_files
 
 
+def is_pure_deletion(entry):
+    """True for a file the change only shrinks: a whole-file removal, or a
+    modified file with deletions and no additions (any path)."""
+    return is_whole_file_removal(entry) or (
+        entry.get("status") == "modified"
+        and int(entry.get("additions", 0)) == 0
+        and int(entry.get("deletions", 0)) > 0)
+
+
+def gate_count(files, extra_globs=()):
+    """The required gate's measure. Returns (added, not_counted, gated_files).
+
+    The gate counts added lines and every non-excluded file except a pure
+    deletion, so a change that only deletes passes at any size and a mixed
+    change is held to the budget by what it adds. Deleted lines and every
+    line in an excluded path add to `not_counted`. A zero-line rename, mode
+    change or binary edit still counts as a file. Advisory labels keep
+    count_files.
+    """
+    added = not_counted = gated_files = 0
+    for entry in files:
+        additions = int(entry.get("additions", 0))
+        deletions = int(entry.get("deletions", 0))
+        if is_excluded(entry.get("filename", ""), extra_globs):
+            not_counted += additions + deletions
+            continue
+        added += additions
+        not_counted += deletions
+        if not is_pure_deletion(entry):
+            gated_files += 1
+    return added, not_counted, gated_files
+
+
+def gate_note(files, extra_globs=()):
+    """One log line on pure-deletion files the gate leaves out, if any."""
+    pure = sum(1 for entry in files if is_pure_deletion(entry)
+               and not is_excluded(entry.get("filename", ""), extra_globs))
+    return ([f"Gate counts added lines: {pure} deletion-only files are not counted"]
+            if pure else [])
+
+
 def landed_endpoints(event_name, event, repository, default_branch, ref, run_sha, checked_sha):
     """Validate push identity before reading any caller-owned Git objects.
 
@@ -456,9 +502,9 @@ def gate_failure_body(counted, excluded, counted_files,
         GATE_MARKER,
         "## Pull request too large to review (required gate)",
         "",
-        (f"This pull request changes **{counted} counted lines** across "
-         f"{counted_files} {files_word} (raw diff {raw} lines including "
-         f"{excluded} in lockfiles, generated files and fixtures, which "
+        (f"This pull request adds **{counted} counted lines** across "
+         f"{counted_files} {files_word} (raw diff {raw} lines; {excluded} "
+         "deleted lines and lines in lockfiles, generated files and fixtures "
          f"are not counted), over the {threshold}-line / {file_threshold}-file "
          "gate. Reviewers - automated and human alike - cannot review "
          "diffs this large carefully, so this check fails now instead of "
@@ -486,7 +532,7 @@ def gate_exception_body(counted, threshold):
         GATE_MARKER,
         "## Pull request size gate: exception approved",
         "",
-        (f"This pull request changes {counted} counted lines, over the "
+        (f"This pull request adds {counted} counted lines, over the "
          f"{threshold}-line gate, but carries the `{EXCEPTION_LABEL}` label "
          "and an APPROVED review from someone other than the author, so the "
          "gate passes."),
@@ -503,7 +549,7 @@ def gate_under_body(counted, excluded, threshold, file_threshold):
         "## Pull request size gate",
         "",
         (f"This pull request is back under the {threshold}-line / "
-         f"{file_threshold}-file gate ({counted} counted lines, raw diff "
+         f"{file_threshold}-file gate ({counted} counted added lines, raw diff "
          f"{counted + excluded} lines). Thank you."),
     ]
     return "\n".join(lines) + "\n"
@@ -518,10 +564,10 @@ def gate_warn_body(counted, excluded, counted_files,
         GATE_MARKER,
         "## Pull request size gate: large but passing (warning)",
         "",
-        (f"This pull request changes **{counted} counted lines** across "
+        (f"This pull request adds **{counted} counted lines** across "
          f"{counted_files} {files_word} (raw diff {counted + excluded} "
-         f"lines including {excluded} in lockfiles, generated files and "
-         f"fixtures, which are not counted) - over the {warn}-line review "
+         f"lines; {excluded} deleted lines and lines in lockfiles, generated "
+         f"files and fixtures are not counted) - over the {warn}-line review "
          f"target but under the {threshold}-line / "
          f"{file_threshold}-file gate, so this check passes. "
          "The target is 100-200 lines and 10 files or fewer; smaller pull "
@@ -746,6 +792,8 @@ def label_pr(api, number, threshold, extra_globs, log=print):
         f"PR #{number}: {counted} counted lines ({counted_files} files), "
         f"{excluded} excluded lines -> {label}"
     )
+    for note in removal_note(files, extra_globs):
+        log(note)
     api.ensure_label(label)
     current = api.pr_labels(number)
     for stale in SIZE_LABELS:
@@ -852,14 +900,14 @@ def gate_pr(api, number, threshold, extra_globs,
     the gate fails closed.
     """
     files = api.pr_files(number)
-    counted, excluded, counted_files = count_files(files, extra_globs)
+    counted, excluded, counted_files = gate_count(files, extra_globs)
     log(
         f"PR #{number}: {counted} counted lines ({counted_files} files), "
         f"raw diff {counted + excluded} lines ({excluded} excluded), gate "
         f"{threshold} lines / {file_threshold} files, hard stop {hard_stop}, "
         f"warn from {warn}"
     )
-    for note in removal_note(files, extra_globs):
+    for note in gate_note(files, extra_globs):
         log(note)
     if counted <= threshold and counted_files <= file_threshold:
         if counted >= warn:
@@ -922,10 +970,10 @@ def gate_landed(files, extra_globs, threshold=DEFAULT_GATE_THRESHOLD,
                 hard_stop=DEFAULT_HARD_STOP_THRESHOLD,
                 warn=DEFAULT_WARN_THRESHOLD, log=print):
     """Audit a landed range without inheriting any pull-request exception."""
-    counted, excluded, counted_files = count_files(files, extra_globs)
+    counted, excluded, counted_files = gate_count(files, extra_globs)
     log(f"Landed range: {counted} counted lines ({counted_files} files), "
-        f"raw diff {counted + excluded} lines ({excluded} excluded)")
-    for note in removal_note(files, extra_globs):
+        f"raw diff {counted + excluded} lines ({excluded} not counted)")
+    for note in gate_note(files, extra_globs):
         log(note)
     for entry in files:
         if is_excluded(entry["filename"], extra_globs):

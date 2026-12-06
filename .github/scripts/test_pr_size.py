@@ -497,6 +497,18 @@ class LandedGate(unittest.TestCase):
             files = [{"filename": f"src/{i}", "additions": 0, "deletions": 0}
                      for i in range(count)]
             self.assertEqual(pr_size.gate_landed(files, (), log=lambda _: None), count == 20)
+        # Landed ranges count added lines the same way as pull requests.
+        quiet = {"log": lambda _: None}
+        self.assertTrue(pr_size.gate_landed(
+            [{"filename": "src/a.rs", "status": "modified", "additions": 0, "deletions": 3000}],
+            (), **quiet))
+        self.assertTrue(pr_size.gate_landed(
+            [{"filename": "src/a.rs", "status": "modified", "additions": 390, "deletions": 0},
+             {"filename": "src/b.rs", "status": "removed", "additions": 0, "deletions": 2000}],
+            (), **quiet))
+        self.assertFalse(pr_size.gate_landed(
+            [{"filename": "src/a.rs", "status": "added", "additions": 401, "deletions": 0}],
+            (), **quiet))
 
     def test_main_binds_metadata_and_propagates_verdict_and_errors(self):
         before, after = "a" * 40, "b" * 40
@@ -740,7 +752,7 @@ class Gate(unittest.TestCase):
             for i in range(count)
         ]
 
-    def test_deletion_only_passes_but_mixed_or_non_test_deletions_fail(self):
+    def test_deletion_only_passes_at_any_size(self):
         removals = [{"filename": f"test/t{i}.test.ts", "status": "removed",
                      "additions": 0, "deletions": 900} for i in range(40)]
         api = FakeApi(removals)
@@ -748,22 +760,49 @@ class Gate(unittest.TestCase):
         self.assertTrue(pr_size.gate_pr(api, 7, self.GATE, (), self.GATE_FILES,
                                         self.HARD_STOP, self.WARN, log=logs.append))
         self.assertEqual(api.calls, [])
-        self.assertIn("Deletion-only change: 40 whole-file removals and "
-                      "0 test deletions are not counted", logs)
-        self.assertIn("Removed (not counted): test/t39.test.ts", logs)
-        partial = [dict(entry, status="modified") for entry in removals]
+        self.assertIn("Gate counts added lines: 40 deletion-only files are not counted", logs)
+        # Partial deletions at any path, past the label cap, pass too.
+        partial = [dict(entry, status="modified", filename=f"src/s{i}.rs")
+                   for i, entry in enumerate(removals)]
         self.assertTrue(self._call(FakeApi(partial)))
-        self.assertFalse(self._call(FakeApi(partial + [dict(partial[0], additions=1)])))
-        source = [dict(entry, filename=f"src/s{i}.ts")
-                  for i, entry in enumerate(partial)]
-        self.assertFalse(self._call(FakeApi(source)))
-        over = [dict(partial[0], filename=f"test/t{i}.test.ts", deletions=1)
+        many = [dict(partial[0], filename=f"src/m{i}.rs", deletions=1)
                 for i in range(pr_size.DELETION_ONLY_FILE_LIMIT + 1)]
-        self.assertTrue(self._call(FakeApi(over[:-1])))
-        self.assertFalse(self._call(FakeApi(over)))
-        mixed = removals + [{"filename": "src/a.ts", "status": "modified",
-                             "additions": 1, "deletions": 0}]
-        self.assertFalse(self._call(FakeApi(mixed)))
+        self.assertTrue(self._call(FakeApi(many)))
+        self.assertEqual(pr_size.gate_count(partial + removals), (0, 72000, 0))
+
+    def test_gate_counts_added_lines_and_non_deletion_files(self):
+        def edit(name, additions, deletions, status="modified"):
+            return {"filename": name, "status": status,
+                    "additions": additions, "deletions": deletions}
+        # Pure deletion of 3,000 lines passes.
+        self.assertTrue(self._call(FakeApi([edit("src/a.rs", 0, 3000)])))
+        # 401 added lines fail.
+        self.assertFalse(self._call(FakeApi([edit("src/a.rs", 401, 0, "added")])))
+        # 390 added + 2,000 deleted lines pass, counted as 390 in 2 files.
+        mixed = [edit("src/a.rs", 390, 0), edit("src/b.rs", 0, 2000)]
+        self.assertTrue(self._call(FakeApi(mixed)))
+        self.assertEqual(pr_size.gate_count(mixed), (390, 2000, 1))
+        # Lines changed in place count by what they add.
+        self.assertEqual(pr_size.gate_count([edit("src/a.rs", 300, 300)]), (300, 300, 1))
+        # Zero-line renames, mode changes and binary edits still use the file budget.
+        for status in ("renamed", "changed", "modified", "added", "removed"):
+            entry = edit("img/a.png", 0, 0, status)
+            self.assertEqual(pr_size.gate_count([entry])[2],
+                             0 if status == "removed" else 1, status)
+        self.assertEqual(pr_size.gate_count([edit("src/m.ts", 0, 5, "renamed")])[2], 1)
+        # A removed entry that reports additions is not a pure deletion.
+        self.assertEqual(pr_size.gate_count([edit("src/x.ts", 3, 4, "removed")]), (3, 4, 1))
+        # 21 files with additions fail; 21 deletion-only files plus 20 edits pass.
+        self.assertFalse(self._call(FakeApi([edit(f"src/{i}.ts", 1, 0) for i in range(21)])))
+        self.assertTrue(self._call(FakeApi(
+            [edit(f"src/{i}.ts", 1, 0) for i in range(20)]
+            + [edit(f"src/d{i}.ts", 0, 9) for i in range(21)])))
+        # The hard stop applies to added lines, with or without deletions.
+        api = FakeApi([edit("src/a.rs", 1000, 5000)], labels=[pr_size.EXCEPTION_LABEL],
+                      reviews=[self._approved()])
+        self.assertFalse(self._call(api))
+        # Excluded paths stay out of the added count.
+        self.assertEqual(pr_size.gate_count([edit("package-lock.json", 900, 10)]), (0, 910, 0))
 
     def test_under_threshold_passes_silently(self):
         api = FakeApi([{"filename": "a.ts", "additions": 5, "deletions": 0}])
@@ -946,7 +985,7 @@ class Gate(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn("401 counted lines", comments[0])
         self.assertIn("raw diff 1301 lines", comments[0])
-        self.assertIn("900 in lockfiles", comments[0])
+        self.assertIn("900 deleted lines and lines in lockfiles", comments[0])
 
     def test_over_file_threshold_fails_even_with_few_lines(self):
         api = FakeApi(self._files(21))
