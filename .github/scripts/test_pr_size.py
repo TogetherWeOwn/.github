@@ -95,7 +95,17 @@ class Sizing(unittest.TestCase):
         counted, excluded, counted_files = pr_size.count_files(files)
         self.assertEqual((counted, excluded, counted_files), (40, 900, 2))
 
-    def test_whole_file_removals_leave_the_line_and_file_counts(self):
+    def test_removal_only_change_drops_whole_file_removals(self):
+        files = [
+            {"filename": "test/old.test.ts", "status": "removed",
+             "additions": 0, "deletions": 700},
+            {"filename": "package-lock.json", "status": "modified",
+             "additions": 0, "deletions": 40},
+        ]
+        self.assertEqual(pr_size.count_files(files), (0, 740, 0))
+        self.assertIn("Removal-only change: 1 ", pr_size.removal_note(files))
+
+    def test_mixed_change_counts_removals_partial_deletions_and_renames(self):
         files = [
             {"filename": "test/old.test.ts", "status": "removed",
              "additions": 0, "deletions": 700},
@@ -104,7 +114,16 @@ class Sizing(unittest.TestCase):
             {"filename": "src/moved.ts", "status": "renamed",
              "additions": 0, "deletions": 5},
         ]
-        self.assertEqual(pr_size.count_files(files), (95, 700, 2))
+        self.assertEqual(pr_size.count_files(files), (795, 0, 3))
+        self.assertIn("1 whole-file removals are counted", pr_size.removal_note(files))
+        self.assertIsNone(pr_size.removal_note(files[1:]))
+
+    def test_removal_only_cap(self):
+        limit = pr_size.REMOVAL_ONLY_FILE_LIMIT
+        files = [{"filename": f"test/t{i}.ts", "status": "removed",
+                  "additions": 0, "deletions": 10} for i in range(limit + 1)]
+        self.assertEqual(pr_size.count_files(files[:limit]), (0, 10 * limit, 0))
+        self.assertEqual(pr_size.count_files(files), (10 * (limit + 1), 0, limit + 1))
 
     def test_removed_status_with_additions_is_still_counted(self):
         files = [{"filename": "src/odd.ts", "status": "removed",
@@ -220,7 +239,53 @@ class LandedObjects(unittest.TestCase):
                                               before, git("rev-parse", "HEAD"))
             self.assertEqual({entry["filename"]: entry.get("status") for entry in files},
                              {"old.txt": "removed", "new.txt": None, "Cargo.lock": None})
-            self.assertEqual(pr_size.count_files(files), (3, 3, 1))
+            self.assertEqual(pr_size.count_files(files), (5, 1, 2))
+
+    def test_removal_only_range_rename_and_typechange(self):
+        with tempfile.TemporaryDirectory() as repo:
+            env = fixture_git_env()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], env=env,
+                                               stderr=subprocess.DEVNULL).decode().strip()
+
+            def write(name, text):
+                with open(os.path.join(repo, name), "w", encoding="utf-8") as handle:
+                    handle.write(text)
+
+            git("init", "--quiet")
+            body = "".join(f"line {i}\n" for i in range(20))
+            for name in ("gone.txt", "also-gone.txt", "moved.txt", "linked.txt"):
+                write(name, body)
+            git("add", ".")
+            git("commit", "-qm", "before")
+            before = git("rev-parse", "HEAD")
+            os.remove(os.path.join(repo, "gone.txt"))
+            os.remove(os.path.join(repo, "also-gone.txt"))
+            git("add", "-A")
+            git("commit", "-qm", "purge")
+            purge = git("rev-parse", "HEAD")
+            objects = os.path.join(repo, ".git", "objects")
+            files = pr_size.read_landed_files(objects, before, purge)
+            self.assertEqual(pr_size.count_files(files), (0, 40, 0))
+            os.rename(os.path.join(repo, "moved.txt"), os.path.join(repo, "renamed.txt"))
+            write("renamed.txt", body + "edit\n")
+            os.remove(os.path.join(repo, "linked.txt"))
+            os.symlink("renamed.txt", os.path.join(repo, "linked.txt"))
+            git("add", "-A")
+            git("commit", "-qm", "edits")
+            files = pr_size.read_landed_files(objects, purge, git("rev-parse", "HEAD"))
+            self.assertEqual({entry["filename"]: entry.get("status") for entry in files},
+                             {"renamed.txt": None, "linked.txt": None})
+            files = pr_size.read_landed_files(objects, before, git("rev-parse", "HEAD"))
+            self.assertEqual(pr_size.count_files(files)[2], 4)
+            kept = {"filename": "also-gone.txt", "additions": 0, "deletions": 20}
+            added = {"filename": "gone.txt", "additions": 1, "deletions": 20}
+            for numstat, error in (([kept, added], "removal has additions"),
+                                   ([kept], "inventories disagree")):
+                with self.subTest(error=error), self.assertRaisesRegex(ValueError, error), \
+                        mock.patch.object(pr_size, "parse_landed_numstat", return_value=numstat):
+                    pr_size.read_landed_files(objects, before, purge)
 
     def test_hostile_caller_diff_configuration_is_not_executed(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -564,14 +629,20 @@ class Gate(unittest.TestCase):
             for i in range(count)
         ]
 
-    def test_whole_file_removals_pass_but_partial_deletions_still_fail(self):
+    def test_removal_only_passes_but_mixed_or_partial_deletions_fail(self):
         removals = [{"filename": f"test/t{i}.test.ts", "status": "removed",
                      "additions": 0, "deletions": 900} for i in range(40)]
         api = FakeApi(removals)
-        self.assertTrue(self._call(api))
+        logs = []
+        self.assertTrue(pr_size.gate_pr(api, 7, self.GATE, (), self.GATE_FILES,
+                                        self.HARD_STOP, self.WARN, log=logs.append))
         self.assertEqual(api.calls, [])
+        self.assertIn("Removal-only change: 40 whole-file removals are not counted", logs)
         partial = [dict(entry, status="modified") for entry in removals]
         self.assertFalse(self._call(FakeApi(partial)))
+        mixed = removals + [{"filename": "src/a.ts", "status": "modified",
+                             "additions": 1, "deletions": 0}]
+        self.assertFalse(self._call(FakeApi(mixed)))
 
     def test_under_threshold_passes_silently(self):
         api = FakeApi([{"filename": "a.ts", "additions": 5, "deletions": 0}])
