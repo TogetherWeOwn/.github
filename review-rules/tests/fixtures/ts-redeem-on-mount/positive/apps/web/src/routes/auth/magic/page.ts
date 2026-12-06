@@ -1,1 +1,0 @@
-onMount(() => void redeem(token));

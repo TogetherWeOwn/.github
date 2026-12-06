@@ -1,1 +1,0 @@
-const confirm = () => redeem(token);

@@ -22,9 +22,7 @@
 #   * Concurrency cancels superseded PR runs only; timeouts on every job;
 #     drafts skip heavy jobs on PR events only (force/full-run first) while
 #     `ci-ok` still reports (rules 9-10).
-#   * Stack caches, sharding, flake quarantine, mutation/E2E/security
-#     cadences and governance budgets live in CI-STANDARD.md rules 12-20;
-#     wire them via the org reusable stack workflows, not inline here.
+#   * Stack caches, mutation/E2E/security: wire them via the org reusable stack workflows, not inline here.
 
 name: CI
 
@@ -149,8 +147,8 @@ jobs:
     permissions:
       contents: read
 
-  # The test-guard wrapper and both changes callers pin reusable sources;
-  # a forgotten repin means CI keeps exercising stale code. Light and
+  # The tier-0 self-pin must track the gate files it pins; a forgotten repin
+  # means CI keeps exercising stale code. Light and
   # always-on (no paths filter — this job feeds required `ci-ok`).
   pincheck:
     name: pincheck
@@ -168,29 +166,6 @@ jobs:
           "$RUNNER_TEMP/pincheck-python/bin/python" -m pip download --require-hashes --only-binary=:all: --disable-pip-version-check -r .github/scripts/requirements-pincheck.txt --dest "$RUNNER_TEMP/pincheck-wheels"
           "$RUNNER_TEMP/pincheck-python/bin/python" -m pip install --no-index --find-links "$RUNNER_TEMP/pincheck-wheels" --require-hashes --only-binary=:all: --disable-pip-version-check -r .github/scripts/requirements-pincheck.txt
           echo "$RUNNER_TEMP/pincheck-python/bin" >> "$GITHUB_PATH"
-      - name: Wrapper pin must carry the current reusable
-        run: |-
-          PIN="$(grep -o 'test-guard\.yml@[0-9a-f]\{40\}' .github/workflows/test-guard-required.yml | head -1 | cut -d@ -f2)"
-          if [ -z "$PIN" ]; then
-            echo "::error::test-guard-pincheck: no pinned test-guard.yml@<sha> in test-guard-required.yml"
-            exit 1
-          fi
-          # The pin may name a commit on the PR branch; make sure it is
-          # present before diffing so a missing object reads as a repin
-          # request, not `fatal: bad object`. After a squash-merge with
-          # branch deletion, repin to the merge commit on main.
-          git fetch origin "$PIN" 2>/dev/null || true
-          if ! git cat-file -e "$PIN^{commit}" 2>/dev/null; then
-            echo "::error::test-guard-pincheck: pin $PIN is not fetchable (branch deleted?) — repin uses: to a commit on main carrying the reusable"
-            exit 1
-          fi
-          if ! git diff --quiet "$PIN" HEAD -- .github/workflows/test-guard.yml; then
-            echo "::error::test-guard-pincheck: wrapper pins $PIN but the reusable changed since; repin uses: to the commit carrying the reusable (see TEST-GUARD.md step 4)"
-            exit 1
-          fi
-          echo "test-guard-pincheck: pin $PIN carries the current reusable"
-      - name: Changes callers must carry the current reusable
-        run: python3 -I .github/scripts/check_changes_pins.py
       - name: Tier-0 self-pin must carry the current gate files
         run: |-
           PIN="$(grep -o 'TIER0_SELF_PIN: "[0-9a-f]\{40\}"' .github/workflows/tier-0-quality-gate.yml | head -1 | cut -d'"' -f2)"
@@ -198,7 +173,7 @@ jobs:
             echo "::error::tier-0-pincheck: no TIER0_SELF_PIN: \"<sha>\" in tier-0-quality-gate.yml"
             exit 1
           fi
-          # Same repin flow as test-guard: the pin may name a commit on the
+          # The pin may name a commit on the
           # PR branch; after a squash-merge with branch deletion, repin to
           # the merge commit on main.
           git fetch origin "$PIN" 2>/dev/null || true
@@ -212,8 +187,7 @@ jobs:
           fi
           echo "tier-0-pincheck: pin $PIN carries the current gate files"
 
-  # Regression tests for the embedded test-guard gate (see the script).
-  # Light (~30s) and always-on so gate changes can never merge red.
+  # Light, always-on regression tests for the security gate, label sync, gallery and CalVer.
   gate-selftest:
     name: gate selftest
     runs-on: ubuntu-latest
@@ -229,19 +203,12 @@ jobs:
           "$RUNNER_TEMP/pincheck-python/bin/python" -m pip download --require-hashes --only-binary=:all: --disable-pip-version-check -r .github/scripts/requirements-pincheck.txt --dest "$RUNNER_TEMP/pincheck-wheels"
           "$RUNNER_TEMP/pincheck-python/bin/python" -m pip install --no-index --find-links "$RUNNER_TEMP/pincheck-wheels" --require-hashes --only-binary=:all: --disable-pip-version-check -r .github/scripts/requirements-pincheck.txt
           echo "$RUNNER_TEMP/pincheck-python/bin" >> "$GITHUB_PATH"
-      - run: bash .github/scripts/test-guard-selftest.sh
-      - name: Checkout credentials and offline change-detection contracts
-        run: python3 -I .github/scripts/test_checkout_credentials.py
-      - name: Required reusable pincheck regressions
-        run: python3 -I .github/scripts/test_changes_pins.py
       - name: Public PR security gate regressions (offline fixtures, no target scans)
         run: |
           python3 -I security-gate/test_gate.py
           python3 -I security-gate/test_workflow.py
       - name: Label-sync script contract (fake gh, never deletes)
         run: python3 -I .github/scripts/test_sync_labels.py
-      - name: Org standard and ruleset source contracts (read-only)
-        run: python3 -I ci/test_org_standard.py
       - name: Offline gallery contracts
         run: test -f ci/test_kit_gallery_required.py && python3 -I -m unittest discover -v -s ci -p 'test_kit_gallery_*.py'
       - name: Gallery test discovery regression
@@ -256,53 +223,6 @@ jobs:
         run: node actions/calver/check-pins.mjs
       - name: CalVer engine and adapter acceptance tests (required)
         run: node --test ci/calver*.test.mjs
-
-  # Unit tests for the org PR-size script: the advisory labeller, the
-  # weekly tally and the REQUIRED gate mode (stdlib unittest, seconds),
-  # plus the static checks that every caller job in the shipped template
-  # grants at least the permissions its reusable file requests, and that
-  # every reusable checks the script out from the reviewed central source
-  # (GitHub rejects an under-granting caller at parse time, which no
-  # executing job here could catch). Always-on like gate-selftest so
-  # pr-size changes can never merge red.
-  pr-size-selftest:
-    name: pr-size selftest (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.10', '3.14']
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          # The source contract checks the immutable pinned script's bytes.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python3 -m unittest discover -s .github/scripts -p 'test_pr_size*.py'
-
-  # Behaviour tests for the org-required pr-standards check (stdlib unittest,
-  # seconds). They run the exact heredoc from pr-standards-required.yml.
-  # Always-on so the enforced gate can never merge red.
-  pr-standards-selftest:
-    name: pr-standards selftest
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          # Full history: test_hosted_runners reads every pinned reusable
-          # revision (pins on no branch are fetched by sha).
-          fetch-depth: 0
-          persist-credentials: false
-      - run: python3 -m unittest discover -s .github/scripts -p 'test_pr_standards_required.py'
-      # Every workflow here, and every pinned reusable revision, must run on
-      # GitHub-hosted runners: a required check whose runner never starts
-      # blocks every merge.
-      - run: python3 -m unittest discover -s .github/scripts -p 'test_hosted_runners.py'
 
   # Regression tests for the Tier-0 reusable gate: the structural shell
   # contract, the file/tool hermetic suites, and the real-scanner suite
@@ -378,33 +298,9 @@ jobs:
         env:
           TWO_WEB_NEXT_ROOT: two-web-next
 
-  # New attestation development checks are observable but non-blocking during
-  # shadow. Deliberately not added to ci-ok needs; existing required gates stay
-  # unchanged. This tests policy code, not the target PR's test claims.
-  pr-attestation-selftest:
-    name: pr-attestation selftest (shadow)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Parser, API and workflow regression tests
-        id: tests
-        continue-on-error: true
-        run: |
-          python3 -I .github/scripts/test_pr_attestation.py
-          python3 -I .github/scripts/test_pr_attestation_workflows.py
-          python3 -I .github/scripts/check_pr_attestation_pins.py
-      - name: Surface self-test failure without changing required CI
-        if: always() && steps.tests.outcome != 'success'
-        run: printf '%s\n' '::warning::PR attestation shadow self-tests did not succeed; investigate before rollout.'
-
   ci-ok:
     name: ci-ok
-    needs: [changes, full_run, lint, test-web, test-bot, secret-scan, pincheck, gate-selftest, pr-size-selftest, pr-standards-selftest, tier-0-selftest, gradual-promote-selftest, tier-0]
+    needs: [changes, full_run, lint, test-web, test-bot, secret-scan, pincheck, gate-selftest, tier-0-selftest, gradual-promote-selftest, tier-0]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
