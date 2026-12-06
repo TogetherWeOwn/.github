@@ -119,7 +119,7 @@ class Sizing(unittest.TestCase):
              "additions": 0, "deletions": 100},
             {"filename": "pkg/api_test.go", "status": "modified",
              "additions": 0, "deletions": 50},
-            {"filename": "ui/spec/form.ts", "status": "modified",
+            {"filename": "ui/__tests__/form.ts", "status": "modified",
              "additions": 0, "deletions": 25},
             {"filename": "ui/form.spec.ts", "status": "modified",
              "additions": 0, "deletions": 25},
@@ -139,8 +139,16 @@ class Sizing(unittest.TestCase):
                          "additions": 0, "deletions": 10}]
         self.assertEqual(pr_size.count_files(prod), (1560, 0, 9))
         for name in ("src/latest.rs", "src/contest/a.py", "docs/testing.md",
-                     "src/tests.rs", "testdata/a.json"):
+                     "src/tests.rs", "testdata/a.json", "spec/openapi.yaml",
+                     "api/openapi.spec.yaml", "src/spec/auth.rs", "app/test/page.tsx",
+                     "scripts/test/deploy.sh", "deploy/latest_tests.sh",
+                     ".env.test.local", "tests/fixtures/data.json",
+                     ".github/workflows/ci_test.yml", ".github/scripts/test_pr_size.py"):
             self.assertFalse(pr_size.is_test_path(name), name)
+        # A control character in a path cannot start a new log line.
+        hostile = [{"filename": "tests/a\n::error::x.py", "status": "modified",
+                    "additions": 0, "deletions": 1}]
+        self.assertTrue(all("\n" not in line for line in pr_size.removal_note(hostile)))
         # A rename or a mode change in a test path is not a test deletion.
         for status in ("renamed", "copied", "changed", None):
             entry = dict(trims[0], status=status)

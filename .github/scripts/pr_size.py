@@ -107,9 +107,13 @@ DEFAULT_GATE_FILE_THRESHOLD = 20
 DEFAULT_HARD_STOP_THRESHOLD = 1000
 DEFAULT_WARN_THRESHOLD = 200
 DELETION_ONLY_FILE_LIMIT = 300
-# Test paths whose deletion-only edits a deletion-only change does not count.
-TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
+# Test paths whose deletion-only edits a deletion-only change does not count:
+# source files in a tests directory or with a test file name. Config, data,
+# docs and anything under .github never qualify.
+TEST_DIRS = frozenset({"tests", "__tests__"})
 TEST_NAME_GLOBS = ("test_*.py", "*_test.*", "*_tests.*", "*.test.*", "*.spec.*")
+TEST_SOURCE_SUFFIXES = (".py", ".rs", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx",
+                        ".mjs", ".cjs", ".go", ".java", ".kt", ".rb")
 EXCEPTION_LABEL = "size-exception"
 EXCEPTION_LABEL_COLOR = "5319E7"
 # The split procedure for over-gate pull requests, published once in the
@@ -200,10 +204,17 @@ def is_whole_file_removal(entry):
 
 
 def is_test_path(path):
-    """True for a path in a test directory or with a test file name."""
+    """True for a test source file in a test directory or with a test name."""
     *dirs, name = path.split("/")
+    if not name.endswith(TEST_SOURCE_SUFFIXES) or ".github" in dirs:
+        return False
     return (any(part in TEST_DIRS for part in dirs)
             or any(fnmatch.fnmatchcase(name, glob) for glob in TEST_NAME_GLOBS))
+
+
+def log_safe(name):
+    """A path with control characters escaped, so it cannot start a log line."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in name)
 
 
 def is_test_deletion(entry):
@@ -249,8 +260,8 @@ def removal_note(files, extra_globs=()):
     trimmed = [entry["filename"] for entry in deleted if is_test_deletion(entry)]
     return ([f"Deletion-only change: {len(removed)} whole-file removals and "
              f"{len(trimmed)} test deletions are not counted"]
-            + [f"Removed (not counted): {name}" for name in removed]
-            + [f"Test lines deleted (not counted): {name}" for name in trimmed])
+            + [f"Removed (not counted): {log_safe(name)}" for name in removed]
+            + [f"Test lines deleted (not counted): {log_safe(name)}" for name in trimmed])
 
 
 def count_files(files, extra_globs=()):

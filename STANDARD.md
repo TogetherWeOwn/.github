@@ -500,15 +500,16 @@ counted-line exclusions (lockfiles, generated files, vendored code,
 snapshots, fixtures - plus each repo's `exclude-extra`). The metric is
 additions + deletions against the PR base; gate comments report raw and
 reviewable totals separately. A whole-file removal is a file with API
-status `removed` and no additions, or a Git delete in a landed range. In a
-removal-only change (every other file is excluded, and at most 300 files are
-removed), whole-file removals leave both the line and file counts: nothing
-is left to read, and the file list still shows every deleted path. In any
-other change they count as before, as do deletions inside a kept file and
-renames. A deletion-only edit of a kept test file (no additions; a `tests/`,
-`test/`, `__tests__/` or `spec/` directory, or a `test_*.py`, `*_test.*`,
-`*_tests.*`, `*.test.*` or `*.spec.*` name) counts as a removal here, under
-the same 300-file cap. Hiding files in GitHub's display is not
+status `removed` and no additions, or a Git delete in a landed range. A
+test deletion is an edit of a kept test source file that only deletes
+lines: a code file (for example `.py`, `.rs`, `.ts`, `.go`) outside
+`.github/`, in a `tests/` or `__tests__/` directory or named `test_*.py`,
+`*_test.*`, `*_tests.*`, `*.test.*` or `*.spec.*` (case-sensitive). In a
+deletion-only change (every other file is excluded, and at most 300 files
+are whole-file removals or test deletions), those files leave both the line
+and file counts: the file list still shows every path. In any other change
+every file counts, including deletions inside kept files and renames.
+Hiding files in GitHub's display is not
 exclusion - only the script's exclusions, per repo config, count.
 
 - **Thresholds** (never raise per-repository): target 100-200 reviewable
