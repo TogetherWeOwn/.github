@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -241,6 +242,32 @@ class RepoCase(unittest.TestCase):
         self.assertIn("--verify-comment", pinact[0])
         self.assertEqual((self.work / "pinact.yaml").read_text(), "version: 3\n")
         self.assertFalse((self.work / "workflow-data/.github/pinact.yaml").exists())
+
+    def test_policy_waived_findings_pass_with_zizmor_findings_exit(self):
+        safe = "on:\n  pull_request_target:\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n"
+        self.put(".github/workflows/pr-vouch.yml", safe)
+        self.put(".github/workflows/ci.yml")
+        entries = self.commit()
+
+        def finding(name, ident):
+            return {"ident": ident, "locations": [{"symbolic": {"key": {"Local": {
+                "verbatim_path": str(self.work / "workflow-data/.github/workflows" / name)}}}}]}
+        cases = [
+            ((14, [finding("pr-vouch.yml", "dangerous-triggers")]), "passed"),
+            ((14, [finding("ci.yml", "dangerous-triggers")]), "failed"),
+            ((12, [finding("pr-vouch.yml", "stale-action-refs")]), "failed"),
+            ((14, []), "failed"),
+            ((1, []), "failed"),
+        ]
+        for zizmor, expected in cases:
+            for leftover in ("workflow-data", "policy-home"):
+                shutil.rmtree(self.work / leftover, ignore_errors=True)
+            (self.work / "pinact.yaml").unlink(missing_ok=True)
+            with patch.object(gate, "run_scan", side_effect=[zizmor, (0, SARIF)]), \
+                    patch.dict(os.environ, {"GITHUB_TOKEN": "present"}):
+                results = gate.workflow_scans(self.repo, entries, gate.discover(entries), self.work,
+                                              self.evidence, self.root)
+            self.assertEqual(results[0]["status"], expected, zizmor)
 
     def test_policy_missing_token_fails(self):
         self.put(".github/workflows/ci.yml")

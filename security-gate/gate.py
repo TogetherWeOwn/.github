@@ -433,6 +433,7 @@ def vex_clean(data):
 # checkout/switch/worktree that could put PR code on disk, the auditor findings t3code's copies
 # raise are waived: dangerous-triggers, artipacked, undocumented-permissions, concurrency-limits.
 # Every other finding, and every finding in any other file, still fails the gate.
+ZIZMOR_FINDINGS_EXIT = frozenset(range(10, 15))
 CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size.yml", "issue-vouch.yml"})
 CONTRIBUTOR_WAIVED_FINDINGS = frozenset({
     "dangerous-triggers", "artipacked", "undocumented-permissions", "concurrency-limits"})
@@ -488,9 +489,12 @@ def workflow_scans(repo, entries, found, work, evidence, tools):
     for name, command in commands:
         try:
             rc, data = run_scan(command, work, evidence, name, env)
-            require(rc == 0, f"{name} failed ({rc})")
+            # zizmor exits 10-14 when it reports findings (10 + highest severity); the waiver below
+            # decides whether those findings fail the gate. Any other nonzero exit is a tool failure.
+            require(rc == 0 or name == "zizmor" and rc in ZIZMOR_FINDINGS_EXIT, f"{name} failed ({rc})")
             if name == "zizmor":
                 require(isinstance(data, list), "zizmor returned invalid output")
+                require(rc == 0 or data, "zizmor returned invalid output")
                 data = [f for f in data if not contributor_trigger_exception(f, tree)]
                 require(not data, "zizmor reported findings or invalid output")
             else:
