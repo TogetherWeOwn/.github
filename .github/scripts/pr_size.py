@@ -30,8 +30,8 @@ Two contracts share this one file:
   reviewability budget, far below any reviewer ceiling (see the gate
   reusable's threshold comment for the sources).
 
-Advisory size (labels) is additions + deletions over the files the pull-request API reports,
-excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
+Advisory size (labels) is additions + deletions over the files the
+pull-request API reports, excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
 adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A deletion-only
 change - every other counted file is a whole-file removal (API status
 "removed" with no additions, or a Git delete in a landed range) or a
@@ -41,10 +41,9 @@ DELETION_ONLY_FILE_LIMIT of them - drops those files from the line and
 file counts: no new line is left to read. In any other change, they count
 as before. A renamed file is judged by its new path. Binary
 files report 0 additions/deletions in the API, so images and other binaries
-never inflate the count. The gate and its
-comments report raw and reviewable (counted) totals separately: the raw
-total is every reported line, the reviewable total is after exclusions,
-and only the reviewable total is gated. Hiding files in GitHub's display
+never inflate the count. The gate measures added lines instead (see
+gate_count); its comments report the raw total (every reported line) and
+the counted total separately, and only the counted total is gated. Hiding files in GitHub's display
 is not exclusion - the exclusions above are the script's, applied per
 repository config, never the viewer's.
 
@@ -327,7 +326,8 @@ def gate_note(files, extra_globs=()):
     """One log line on pure-deletion files the gate leaves out, if any."""
     pure = sum(1 for entry in files if is_pure_deletion(entry)
                and not is_excluded(entry.get("filename", ""), extra_globs))
-    return ([f"Gate counts added lines: {pure} deletion-only files are not counted"]
+    noun = "file is" if pure == 1 else "files are"
+    return ([f"Gate counts added lines: {pure} deletion-only {noun} not counted"]
             if pure else [])
 
 
@@ -903,7 +903,7 @@ def gate_pr(api, number, threshold, extra_globs,
     counted, excluded, counted_files = gate_count(files, extra_globs)
     log(
         f"PR #{number}: {counted} counted lines ({counted_files} files), "
-        f"raw diff {counted + excluded} lines ({excluded} excluded), gate "
+        f"raw diff {counted + excluded} lines ({excluded} not counted), gate "
         f"{threshold} lines / {file_threshold} files, hard stop {hard_stop}, "
         f"warn from {warn}"
     )

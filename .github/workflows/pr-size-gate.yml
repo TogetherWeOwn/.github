@@ -26,8 +26,8 @@
 # no threshold inputs, so a caller cannot weaken the gate; do not raise
 # them per repository). Counted = ADDED lines after the script's
 # lockfile / generated / fixture exclusions, over every file except a
-# pure deletion (whole-file removal, or an edit with no additions), so a
-# deletion-only change passes at any size.
+# pure deletion (a whole-file removal, or a modified file with deletions
+# and no additions), so a deletion-only change passes at any size.
 #   - Target: 100-200 reviewable lines and 10 or fewer files.
 #   - Warn: at or above 200 counted lines the gate posts a warning
 #     comment and still passes.

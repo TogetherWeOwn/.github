@@ -774,6 +774,9 @@ class Gate(unittest.TestCase):
         def edit(name, additions, deletions, status="modified"):
             return {"filename": name, "status": status,
                     "additions": additions, "deletions": deletions}
+        self.assertEqual(pr_size.gate_note([edit("src/a.rs", 0, 3)]),
+                         ["Gate counts added lines: 1 deletion-only file is not counted"])
+        self.assertEqual(pr_size.gate_note([edit("package-lock.json", 0, 3)]), [])
         # Pure deletion of 3,000 lines passes.
         self.assertTrue(self._call(FakeApi([edit("src/a.rs", 0, 3000)])))
         # 401 added lines fail.
@@ -826,6 +829,8 @@ class Gate(unittest.TestCase):
         self.assertEqual(len(comments), 1)
         self.assertIn(pr_size.GATE_MARKER, comments[0])
         self.assertIn("250 counted lines", comments[0])
+        self.assertIn("adds **250 counted lines**", comments[0])
+        self.assertIn("deleted lines and lines in lockfiles", comments[0])
         self.assertIn(f"{self.WARN}-line", comments[0])
         self.assertIn(f"{self.GATE_FILES}-file gate", comments[0])
 
