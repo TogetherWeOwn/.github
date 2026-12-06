@@ -16,7 +16,6 @@ GitHub issues (`Fixes #123`) or describe the problem in your own words.
 
 ## Releases
 
-Releases follow [STANDARD.md](STANDARD.md#5-release).
 
 ## Security
 
