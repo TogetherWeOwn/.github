@@ -27,9 +27,13 @@ Two contracts share this one file:
 
 Size is additions + deletions over the files the pull-request API reports,
 excluding lockfiles, generated files and fixtures (see EXCLUDED below; a repo
-adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA). A renamed file is
-judged by its new path. Binary files report 0 additions/deletions in the API,
-so images and other binaries never inflate the count. The gate and its
+adds its own generated paths with PR_SIZE_EXCLUDE_EXTRA) and whole-file
+removals. A removed file (API status "removed", or a Git delete in a landed
+range) adds no lines to review: the only question is whether the file should
+go, and the file list answers it. Its lines and the file itself leave the
+line and file counts. A partial deletion inside a kept file still counts, and
+a rename is never a removal. A renamed file is judged by its new path.
+Binary files report 0 additions/deletions in the API, so images and other binaries never inflate the count. The gate and its
 comments report raw and reviewable (counted) totals separately: the raw
 total is every reported line, the reviewable total is after exclusions,
 and only the reviewable total is gated. Hiding files in GitHub's display
@@ -183,14 +187,23 @@ def size_label(counted):
     raise AssertionError("unreachable: XL has no cap")
 
 
+def is_whole_file_removal(entry):
+    """True only for a file the change deletes outright, never a partial edit."""
+    return entry.get("status") == "removed" and int(entry.get("additions", 0)) == 0
+
+
 def count_files(files, extra_globs=()):
-    """files: API file objects. Returns (counted, excluded, counted_files)."""
+    """files: API file objects. Returns (counted, excluded, counted_files).
+
+    Excluded paths and whole-file removals add to `excluded`, never to the
+    counted lines or files.
+    """
     counted = 0
     excluded = 0
     counted_files = 0
     for entry in files:
         lines = int(entry.get("additions", 0)) + int(entry.get("deletions", 0))
-        if is_excluded(entry.get("filename", ""), extra_globs):
+        if is_whole_file_removal(entry) or is_excluded(entry.get("filename", ""), extra_globs):
             excluded += lines
         else:
             counted += lines
@@ -301,6 +314,17 @@ def read_landed_files(objects_dir, before, after):
         names = [name.decode("utf-8", "surrogateescape") for name in raw_names.split(b"\0")[:-1]]
         if names != [entry["filename"] for entry in files]:
             raise ValueError("landed-range inventories disagree")
+        raw_removed = git("diff", *options, "--diff-filter=D", "--name-only", before, after, "--")
+        if raw_removed and not raw_removed.endswith(b"\0"):
+            raise ValueError("truncated landed-range removal inventory")
+        removed = {name.decode("utf-8", "surrogateescape")
+                   for name in raw_removed.split(b"\0")[:-1]}
+        by_name = {entry["filename"]: entry for entry in files}
+        for name in removed:
+            entry = by_name.get(name)
+            if entry is None or entry["additions"] != 0:
+                raise ValueError("landed-range removal inventory disagrees")
+            entry["status"] = "removed"
         return files
 
 
@@ -312,8 +336,8 @@ def comment_body(counted, excluded, counted_files, threshold):
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word}, over the {threshold}-line advisory threshold "
-         f"({excluded} further lines in lockfiles, generated files and "
-         "fixtures are not counted)."),
+         f"({excluded} further lines in lockfiles, generated files, "
+         "fixtures and removed files are not counted)."),
         "",
         ("Smaller pull requests get faster, more careful review. If this change "
          "can be split into independently mergeable pieces, please consider "
@@ -349,7 +373,8 @@ def gate_failure_body(counted, excluded, counted_files,
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word} (raw diff {raw} lines including "
-         f"{excluded} in lockfiles, generated files and fixtures, which "
+         f"{excluded} in lockfiles, generated files, fixtures and removed "
+         "files, which "
          f"are not counted), over the {threshold}-line / {file_threshold}-file "
          "gate. Reviewers - automated and human alike - cannot review "
          "diffs this large carefully, so this check fails now instead of "
@@ -411,8 +436,8 @@ def gate_warn_body(counted, excluded, counted_files,
         "",
         (f"This pull request changes **{counted} counted lines** across "
          f"{counted_files} {files_word} (raw diff {counted + excluded} "
-         f"lines including {excluded} in lockfiles, generated files and "
-         f"fixtures, which are not counted) - over the {warn}-line review "
+         f"lines including {excluded} in lockfiles, generated files, "
+         f"fixtures and removed files, which are not counted) - over the {warn}-line review "
          f"target but under the {threshold}-line / "
          f"{file_threshold}-file gate, so this check passes. "
          "The target is 100-200 lines and 10 files or fewer; smaller pull "
@@ -815,7 +840,9 @@ def gate_landed(files, extra_globs, threshold=DEFAULT_GATE_THRESHOLD,
     log(f"Landed range: {counted} counted lines ({counted_files} files), "
         f"raw diff {counted + excluded} lines ({excluded} excluded)")
     for entry in files:
-        if is_excluded(entry["filename"], extra_globs):
+        if is_whole_file_removal(entry):
+            log(f"Removed (not counted): {entry['filename']!r}")
+        elif is_excluded(entry["filename"], extra_globs):
             log(f"Excluded: {entry['filename']!r}")
     if counted > threshold or counted_files > file_threshold or counted >= hard_stop:
         log("::error::pr_size landed range exceeds the budget; no PR exception applies")

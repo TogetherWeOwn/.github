@@ -95,6 +95,22 @@ class Sizing(unittest.TestCase):
         counted, excluded, counted_files = pr_size.count_files(files)
         self.assertEqual((counted, excluded, counted_files), (40, 900, 2))
 
+    def test_whole_file_removals_leave_the_line_and_file_counts(self):
+        files = [
+            {"filename": "test/old.test.ts", "status": "removed",
+             "additions": 0, "deletions": 700},
+            {"filename": "src/app.ts", "status": "modified",
+             "additions": 0, "deletions": 90},
+            {"filename": "src/moved.ts", "status": "renamed",
+             "additions": 0, "deletions": 5},
+        ]
+        self.assertEqual(pr_size.count_files(files), (95, 700, 2))
+
+    def test_removed_status_with_additions_is_still_counted(self):
+        files = [{"filename": "src/odd.ts", "status": "removed",
+                  "additions": 3, "deletions": 4}]
+        self.assertEqual(pr_size.count_files(files), (7, 0, 1))
+
 
 class LandedIdentity(unittest.TestCase):
     def setUp(self):
@@ -202,7 +218,9 @@ class LandedObjects(unittest.TestCase):
             git("commit", "-qm", "after")
             files = pr_size.read_landed_files(os.path.join(repo, ".git", "objects"),
                                               before, git("rev-parse", "HEAD"))
-            self.assertEqual(pr_size.count_files(files), (5, 1, 2))
+            self.assertEqual({entry["filename"]: entry.get("status") for entry in files},
+                             {"old.txt": "removed", "new.txt": None, "Cargo.lock": None})
+            self.assertEqual(pr_size.count_files(files), (3, 3, 1))
 
     def test_hostile_caller_diff_configuration_is_not_executed(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -545,6 +563,15 @@ class Gate(unittest.TestCase):
             {"filename": f"src/f{i}.ts", "additions": each, "deletions": 0}
             for i in range(count)
         ]
+
+    def test_whole_file_removals_pass_but_partial_deletions_still_fail(self):
+        removals = [{"filename": f"test/t{i}.test.ts", "status": "removed",
+                     "additions": 0, "deletions": 900} for i in range(40)]
+        api = FakeApi(removals)
+        self.assertTrue(self._call(api))
+        self.assertEqual(api.calls, [])
+        partial = [dict(entry, status="modified") for entry in removals]
+        self.assertFalse(self._call(FakeApi(partial)))
 
     def test_under_threshold_passes_silently(self):
         api = FakeApi([{"filename": "a.ts", "additions": 5, "deletions": 0}])

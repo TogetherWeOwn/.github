@@ -449,7 +449,8 @@ labeller or silence its own label by deleting a local copy.
 
 - **Thresholds are central and fixed**: `size/S` <= 100, `size/M` <= 400,
   `size/L` <= 1000 counted lines (additions + deletions, lockfiles /
-  generated files / fixtures excluded), `size/XL` above that. They are not
+  generated files / fixtures / whole-file removals excluded), `size/XL`
+  above that. They are not
   caller inputs; changing them is one reviewed PR here.
 - **Advisory only, permanently - with one deliberate exception.** The
   `pr-size` label workflow is never a required status check and must never
@@ -498,7 +499,11 @@ refusal or a superficial review later. One definition, same repo: the
 counted-line exclusions (lockfiles, generated files, vendored code,
 snapshots, fixtures - plus each repo's `exclude-extra`). The metric is
 additions + deletions against the PR base; gate comments report raw and
-reviewable totals separately. Hiding files in GitHub's display is not
+reviewable totals separately. A whole-file removal (API status `removed`
+with no additions, or a Git delete in a landed range) is excluded from both
+the line and file counts: it adds nothing to read, and the file list still
+shows every deleted path. Deletions inside a kept file and renames still
+count. Hiding files in GitHub's display is not
 exclusion - only the script's exclusions, per repo config, count.
 
 - **Thresholds** (never raise per-repository): target 100-200 reviewable
