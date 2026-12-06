@@ -216,8 +216,8 @@ def removal_note(files, extra_globs=()):
     if not removed:
         return []
     if not removal_only(files, extra_globs):
-        return [f"{len(removed)} whole-file removals are counted: the change is not "
-                f"removal-only or removes over {REMOVAL_ONLY_FILE_LIMIT} files"]
+        return [(f"{len(removed)} whole-file removals are counted: the change is not "
+                 f"removal-only or removes over {REMOVAL_ONLY_FILE_LIMIT} files")]
     return ([f"Removal-only change: {len(removed)} whole-file removals are not counted"]
             + [f"Removed (not counted): {name}" for name in removed])
 
