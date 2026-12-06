@@ -717,6 +717,8 @@ class ContributorTriggerExceptionTests(unittest.TestCase):
                 self.assertTrue(gate.contributor_trigger_exception(
                     self.finding(tree, "pr-limits.yml", ident), tree))
                 self.assertFalse(gate.contributor_trigger_exception(self.finding(tree, "ci.yml", ident), tree))
+            self.write(tree, "issue-vouch.yml", self.SAFE + "              ref: context.payload.repository.default_branch,\n")
+            self.assertTrue(gate.contributor_trigger_exception(self.finding(tree, "issue-vouch.yml"), tree))
             for ident in ("template-injection", "excessive-permissions", "unpinned-uses", "superfluous-actions"):
                 self.assertFalse(gate.contributor_trigger_exception(
                     self.finding(tree, "pr-vouch.yml", ident), tree))
@@ -724,6 +726,7 @@ class ContributorTriggerExceptionTests(unittest.TestCase):
     def test_any_pr_checkout_voids_the_waiver(self):
         bad = [
             "          ref: ${{ github.event.pull_request.head.sha }}\n",
+            "              ref: context.payload.pull_request.head.sha,\n",
             "      - run: git checkout FETCH_HEAD\n",
             "            execFileSync('git', ['switch', ref]);\n",
             "      - run: git worktree add pr refs/pull/1/head\n",

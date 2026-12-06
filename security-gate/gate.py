@@ -437,7 +437,7 @@ CONTRIBUTOR_TRIGGER_FILES = frozenset({"pr-vouch.yml", "pr-limits.yml", "pr-size
 CONTRIBUTOR_WAIVED_FINDINGS = frozenset({
     "dangerous-triggers", "artipacked", "undocumented-permissions", "concurrency-limits"})
 PR_CODE_CHECKOUT = re.compile(
-    r"^\s*ref:(?!\s*\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}\s*$)|git\s+(?:checkout|switch|worktree)\b|[\"'](?:checkout|switch|worktree)[\"']", re.M)
+    r"^\s*ref:(?!\s*(?:\$\{\{\s*github\.event\.repository\.default_branch\s*\}\}|context\.payload\.repository\.default_branch,?)\s*$)|git\s+(?:checkout|switch|worktree)\b|[\"'](?:checkout|switch|worktree)[\"']", re.M)
 
 
 def contributor_trigger_exception(finding, tree):
